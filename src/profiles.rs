@@ -1,7 +1,7 @@
 mod sessions;
-use chrono::{DateTime, Local};
 use colored::Colorize;
 use inquire::{Confirm, MultiSelect, Select};
+use jiff::Timestamp;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -1430,7 +1430,16 @@ pub(crate) fn resolve_save_id(
     let identity =
         extract_profile_identity(tokens).ok_or_else(|| AUTH_ERR_INCOMPLETE_ACCOUNT.to_string())?;
     let (desired_base, desired, candidates) = desired_candidates(paths, &identity, &email, &plan)?;
-    if candidates.len() > 1 {
+    // Keep canonical naming for unlabeled aliases of the same workspace.
+    // A labeled alias must not be displaced by a guess after token rotation.
+    if candidates.len() > 1
+        && candidates.iter().any(|id| {
+            profiles_index
+                .profiles
+                .get(id)
+                .is_some_and(|entry| entry.label.is_some())
+        })
+    {
         return resolve_sync_id(paths, profiles_index, tokens)?
             .ok_or_else(|| AUTH_ERR_AMBIGUOUS_SAVED_PROFILES.to_string());
     }
@@ -2357,10 +2366,7 @@ fn append_compact_detail(lines: &mut Vec<String>, text: &str, indent: usize) {
     }
 }
 
-fn format_compact_bucket(
-    bucket: &crate::usage::UsageSnapshotBucket,
-    now: DateTime<Local>,
-) -> String {
+fn format_compact_bucket(bucket: &crate::usage::UsageSnapshotBucket, now: Timestamp) -> String {
     let label = crate::sanitize_for_terminal(&bucket.label);
     let windows = [bucket.primary.as_ref(), bucket.secondary.as_ref()]
         .into_iter()
@@ -2373,10 +2379,7 @@ fn format_compact_bucket(
     format!("  {label}: {}", windows.join("; "))
 }
 
-fn format_compact_window(
-    window: &crate::usage::UsageSnapshotWindow,
-    now: DateTime<Local>,
-) -> String {
+fn format_compact_window(window: &crate::usage::UsageSnapshotWindow, now: Timestamp) -> String {
     let duration = format_window_duration(window.window_seconds);
     let reset = crate::usage::format_reset_timestamp(window.reset_at, now)
         .unwrap_or_else(|| "unknown".to_string());
@@ -2953,7 +2956,7 @@ fn error_summary(label: &str, message: &str) -> String {
 struct ListCtx {
     base_url: Option<String>,
     base_url_error: Option<String>,
-    now: DateTime<Local>,
+    now: Timestamp,
     show_usage: bool,
     show_current_marker: bool,
     show_id: bool,
@@ -2975,7 +2978,7 @@ impl ListCtx {
         Self {
             base_url,
             base_url_error,
-            now: Local::now(),
+            now: Timestamp::now(),
             show_usage,
             show_current_marker,
             show_id,
@@ -3791,7 +3794,7 @@ mod tests {
         let ctx = ListCtx {
             base_url: None,
             base_url_error: None,
-            now: chrono::Local::now(),
+            now: Timestamp::now(),
             show_usage: false,
             show_current_marker: false,
             show_id: true,
@@ -3824,7 +3827,7 @@ mod tests {
         let ctx = ListCtx {
             base_url: None,
             base_url_error: None,
-            now: chrono::Local::now(),
+            now: Timestamp::now(),
             show_usage: false,
             show_current_marker: false,
             show_id: false,
@@ -3890,7 +3893,7 @@ mod tests {
         let ctx = ListCtx {
             base_url: None,
             base_url_error: None,
-            now: chrono::Local::now(),
+            now: Timestamp::now(),
             show_usage: true,
             show_current_marker: false,
             show_id: false,

@@ -151,7 +151,7 @@ pub(super) fn migrate(
     }
     let backup = paths.profiles.join(format!(
         "backup-before-v4-{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        jiff::Timestamp::now().as_nanosecond()
     ));
     dir.create(&backup)
         .map_err(|e| format!("Cannot create migration backup: {e}"))?;

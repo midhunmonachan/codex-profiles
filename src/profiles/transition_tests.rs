@@ -501,3 +501,18 @@ fn import_rejects_case_insensitive_existing_profile_without_mutation() {
     assert_eq!(fs::read(existing_path).unwrap(), before_profile);
     assert_eq!(fs::read(&paths.profiles_index).unwrap(), before_index);
 }
+
+#[test]
+fn saving_rotated_credentials_does_not_guess_between_labeled_aliases() {
+    let (_dir, paths) = setup();
+    for id in ["first", "second"] {
+        write_profile(&paths, id, "one", "alias@example.invalid", id);
+    }
+    write_index(&paths, &[("first", "home"), ("second", "work")]);
+    write_auth(&paths, "one", "alias@example.invalid", "rotated", "rotated");
+    assert!(save_profile(&paths, None, true).is_err());
+    for id in ["first", "second"] {
+        let saved = read_tokens(&profile_path_for_id(&paths.profiles, id)).unwrap();
+        assert_eq!(saved.access_token.as_deref(), Some(id));
+    }
+}

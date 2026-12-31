@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::IsTerminal as _;
@@ -145,15 +145,15 @@ struct UpdateCache {
     #[serde(default)]
     latest_version: String,
     #[serde(default = "update_cache_checked_default")]
-    last_checked_at: DateTime<Utc>,
+    last_checked_at: Timestamp,
     #[serde(default)]
     dismissed_version: Option<String>,
     #[serde(default)]
-    last_prompted_at: Option<DateTime<Utc>>,
+    last_prompted_at: Option<Timestamp>,
 }
 
-fn update_cache_checked_default() -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now)
+fn update_cache_checked_default() -> Timestamp {
+    Timestamp::UNIX_EPOCH
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -277,11 +277,11 @@ fn current_version() -> &'static str {
 fn build_update_cache(
     latest_version: Option<String>,
     dismissed_version: Option<String>,
-    last_prompted_at: Option<DateTime<Utc>>,
+    last_prompted_at: Option<Timestamp>,
 ) -> UpdateCache {
     UpdateCache {
         latest_version: latest_version.unwrap_or_else(|| current_version().to_string()),
-        last_checked_at: Utc::now(),
+        last_checked_at: Timestamp::now(),
         dismissed_version,
         last_prompted_at,
     }
@@ -296,7 +296,7 @@ fn get_upgrade_version_with_debug(config: &UpdateConfig, is_debug: bool) -> Opti
 
     let should_check = match &info {
         None => true,
-        Some(info) => info.last_checked_at < Utc::now() - Duration::hours(20),
+        Some(info) => info.last_checked_at < Timestamp::now() - SignedDuration::from_hours(20),
     };
     if should_check {
         if info.is_none() {
@@ -428,7 +428,7 @@ fn get_upgrade_version_for_popup_with_debug(
     if info
         .as_ref()
         .and_then(|info| info.last_prompted_at)
-        .is_some_and(|last| last > Utc::now() - Duration::hours(24))
+        .is_some_and(|last| last > Timestamp::now() - SignedDuration::from_hours(24))
     {
         return None;
     }
@@ -455,7 +455,7 @@ pub fn dismiss_version(config: &UpdateConfig, version: &str) -> Result<(), Strin
         _ => return Ok(()),
     };
     info.dismissed_version = Some(version.to_string());
-    info.last_prompted_at = Some(Utc::now());
+    info.last_prompted_at = Some(Timestamp::now());
     write_update_cache(&paths, &info)
 }
 
@@ -468,7 +468,7 @@ fn mark_prompted_now(config: &UpdateConfig) -> Result<(), String> {
         Ok(Some(info)) => info,
         _ => return Ok(()),
     };
-    info.last_prompted_at = Some(Utc::now());
+    info.last_prompted_at = Some(Timestamp::now());
     write_update_cache(&paths, &info)
 }
 
@@ -586,7 +586,7 @@ mod tests {
         fs::write(&paths.profiles_lock, "").unwrap();
         let info = UpdateCache {
             latest_version: version.to_string(),
-            last_checked_at: Utc::now(),
+            last_checked_at: Timestamp::now(),
             dismissed_version: None,
             last_prompted_at: None,
         };
@@ -1286,7 +1286,7 @@ mod tests {
 
         let paths = paths_for_update(config.codex_home.clone());
         let mut stale = read_update_cache(&paths).unwrap().unwrap();
-        stale.last_checked_at = Utc::now() - Duration::hours(21);
+        stale.last_checked_at = Timestamp::now() - SignedDuration::from_hours(21);
         write_update_cache(&paths, &stale).unwrap();
         let refresh_url = spawn_server(http_ok_response(release_body, "application/json"));
         let _refresh_env = set_env_guard(LATEST_RELEASE_URL_OVERRIDE_ENV_VAR, Some(&refresh_url));
@@ -1325,7 +1325,7 @@ mod tests {
         let mut current_info = read_update_cache(&paths).unwrap().unwrap();
         current_info.latest_version = current;
         current_info.dismissed_version = Some(current_info.latest_version.clone());
-        current_info.last_checked_at = Utc::now();
+        current_info.last_checked_at = Timestamp::now();
         write_update_cache(&paths, &current_info).unwrap();
         assert!(get_upgrade_version_for_popup_with_debug(&config, false).is_none());
 
@@ -1359,7 +1359,7 @@ mod tests {
         fs::create_dir_all(&stale_paths.profiles).unwrap();
         fs::write(&stale_paths.profiles_lock, "").unwrap();
         let mut stale = build_update_cache(Some("99.0.0".to_string()), None, None);
-        stale.last_checked_at = Utc::now() - Duration::hours(21);
+        stale.last_checked_at = Timestamp::now() - SignedDuration::from_hours(21);
         write_update_cache(&stale_paths, &stale).unwrap();
         #[cfg(unix)]
         {

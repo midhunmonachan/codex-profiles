@@ -2,7 +2,6 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_with::{NoneAsEmptyString, serde_as};
 use std::path::Path;
 use std::time::Duration;
 
@@ -55,56 +54,57 @@ pub struct AuthFile {
     pub last_refresh: Option<String>,
 }
 
-#[serde_as]
+fn nonempty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|v| !v.is_empty()))
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Tokens {
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     pub account_id: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     pub id_token: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     pub access_token: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     pub refresh_token: Option<String>,
 }
 
-#[serde_as]
 #[derive(Deserialize)]
 struct IdTokenClaims {
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     sub: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     email: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     organization_id: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     project_id: Option<String>,
     #[serde(rename = "https://api.openai.com/auth")]
     auth: Option<AuthClaims>,
 }
 
-#[serde_as]
 #[derive(Deserialize)]
 struct AuthClaims {
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     chatgpt_plan_type: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     chatgpt_user_id: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     user_id: Option<String>,
     #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
+    #[serde(deserialize_with = "nonempty")]
     chatgpt_account_id: Option<String>,
 }
 
@@ -790,7 +790,7 @@ fn update_auth_tokens(
     });
     root.insert(
         "last_refresh".to_string(),
-        serde_json::json!(chrono::Utc::now().to_rfc3339()),
+        serde_json::json!(jiff::Timestamp::now().to_string()),
     );
     let json =
         serde_json::to_string_pretty(&value).expect("serde_json::Value is always serializable");
@@ -1709,7 +1709,11 @@ mod tests {
         assert!(updated.contains("\"access_token\": \"new-access\""));
         let updated: serde_json::Value = serde_json::from_str(&updated).unwrap();
         assert!(
-            chrono::DateTime::parse_from_rfc3339(updated["last_refresh"].as_str().unwrap()).is_ok()
+            updated["last_refresh"]
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .is_ok()
         );
     }
 

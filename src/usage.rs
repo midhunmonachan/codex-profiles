@@ -1,6 +1,6 @@
-use chrono::{DateTime, Local, TimeZone, Utc};
 use colored::Colorize;
 use fslock::LockFile;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -357,9 +357,9 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }
-    let parsed = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-    let retry_at = parsed.with_timezone(&Utc).timestamp();
-    let now = Utc::now().timestamp();
+    let parsed = jiff::fmt::rfc2822::parse(value).ok()?;
+    let retry_at = parsed.timestamp().as_second();
+    let now = Timestamp::now().as_second();
     if retry_at <= now {
         return Some(Duration::from_millis(0));
     }
@@ -371,7 +371,7 @@ pub(crate) fn fetch_usage_status(
     access_token: &str,
     account_id: &str,
     unavailable_text: &str,
-    now: DateTime<Local>,
+    now: Timestamp,
 ) -> Result<(Vec<String>, Vec<UsageSnapshotBucket>), UsageFetchError> {
     let payload = fetch_usage_payload(base_url, access_token, account_id)?;
     Ok((
@@ -392,7 +392,7 @@ fn build_usage_limits(payload: &UsagePayload) -> UsageLimits {
 fn usage_lines_from_payload(
     payload: &UsagePayload,
     unavailable_text: &str,
-    now: DateTime<Local>,
+    now: Timestamp,
 ) -> Vec<String> {
     let buckets = ordered_usage_buckets(usage_buckets(payload));
     if buckets.is_empty() {
@@ -590,7 +590,7 @@ impl UsageLine {
 
 pub(crate) fn format_limit(
     window: Option<&UsageWindow>,
-    now: DateTime<Local>,
+    now: Timestamp,
     unavailable_text: &str,
 ) -> UsageLine {
     let Some(window) = window else {
@@ -649,13 +649,13 @@ pub(crate) fn format_usage(
         .collect()
 }
 
-pub(crate) fn format_reset_timestamp(reset_at: i64, now: DateTime<Local>) -> Option<String> {
+pub(crate) fn format_reset_timestamp(reset_at: i64, now: Timestamp) -> Option<String> {
     let reset_at = local_from_timestamp(reset_at)?;
-    let time = reset_at.format("%H:%M").to_string();
-    if reset_at.date_naive() == now.date_naive() {
+    let time = reset_at.strftime("%H:%M").to_string();
+    if reset_at.date() == now.to_zoned(jiff::tz::TimeZone::system()).date() {
         Some(time)
     } else {
-        Some(format!("{time} on {}", reset_at.format("%-d %b")))
+        Some(format!("{time} on {}", reset_at.strftime("%-d %b")))
     }
 }
 
@@ -743,9 +743,12 @@ fn style_usage_bar_with_color(bar: &str, left_percent: f64, use_color: bool) -> 
     }
 }
 
-fn local_from_timestamp(ts: i64) -> Option<DateTime<Local>> {
-    let dt = chrono::Utc.timestamp_opt(ts, 0).single()?;
-    Some(dt.with_timezone(&Local))
+fn local_from_timestamp(ts: i64) -> Option<jiff::Zoned> {
+    Some(
+        Timestamp::from_second(ts)
+            .ok()?
+            .to_zoned(jiff::tz::TimeZone::system()),
+    )
 }
 
 #[derive(Debug)]
@@ -1050,7 +1053,8 @@ mod tests {
         let url = spawn_server(resp);
         let base_url = format!("{url}/backend-api");
         let (lines, buckets) =
-            fetch_usage_status(&base_url, "token", "acct", "unavailable", Local::now()).unwrap();
+            fetch_usage_status(&base_url, "token", "acct", "unavailable", Timestamp::now())
+                .unwrap();
         assert!(!lines.is_empty());
         assert!(!buckets.is_empty());
     }
@@ -1060,7 +1064,10 @@ mod tests {
         assert_eq!(parse_retry_after("  "), None);
         assert_eq!(parse_retry_after("2"), Some(Duration::from_secs(2)));
         assert!(parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT").is_some());
-        let future = (Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
+        let future = jiff::fmt::rfc2822::to_string(
+            &(Timestamp::now() + Duration::from_secs(60)).to_zoned(jiff::tz::TimeZone::UTC),
+        )
+        .unwrap();
         assert!(parse_retry_after(&future).is_some_and(|delay| delay > Duration::ZERO));
         assert!(parse_retry_after("not-a-date").is_none());
         assert!(usage_retry_delay(USAGE_RETRY_ATTEMPTS - 1, Some("1")).is_none());
@@ -1186,7 +1193,7 @@ mod tests {
             604800
         );
         assert_eq!(buckets[0].weekly.as_ref().unwrap().left_percent, 75);
-        let lines = usage_lines_from_payload(&payload, "unavailable", Local::now());
+        let lines = usage_lines_from_payload(&payload, "unavailable", Timestamp::now());
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("Weekly: 75% left"));
     }
@@ -1227,7 +1234,7 @@ mod tests {
         let window = RateLimitWindowSnapshot {
             used_percent: 50.0,
             limit_window_seconds: 10,
-            reset_at: Local::now().timestamp(),
+            reset_at: Timestamp::now().as_second(),
         };
         let rate_limit = RateLimitDetails {
             primary_window: Some(window.clone()),
@@ -1239,7 +1246,7 @@ mod tests {
         };
         let limits = build_usage_limits(&payload);
         assert!(limits.primary.is_some());
-        let line = format_limit(limits.primary.as_ref(), Local::now(), "none");
+        let line = format_limit(limits.primary.as_ref(), Timestamp::now(), "none");
         assert!(line.left_percent.is_some());
 
         let invalid_reset = UsageWindow {
@@ -1248,7 +1255,7 @@ mod tests {
             window_seconds: 900,
         };
         assert_eq!(
-            format_limit(Some(&invalid_reset), Local::now(), "none").reset,
+            format_limit(Some(&invalid_reset), Timestamp::now(), "none").reset,
             "unknown"
         );
     }
@@ -1258,7 +1265,7 @@ mod tests {
         let window = RateLimitWindowSnapshot {
             used_percent: 25.0,
             limit_window_seconds: 900,
-            reset_at: Local::now().timestamp(),
+            reset_at: Timestamp::now().as_second(),
         };
         let payload = UsagePayload {
             rate_limit: None,
@@ -1278,13 +1285,13 @@ mod tests {
     #[test]
     fn usage_lines_include_multi_bucket_labels() {
         let _plain = set_plain_guard(true);
-        let now = Local::now();
+        let now = Timestamp::now();
         let payload = UsagePayload {
             rate_limit: Some(RateLimitDetails {
                 primary_window: Some(RateLimitWindowSnapshot {
                     used_percent: 20.0,
                     limit_window_seconds: 18000,
-                    reset_at: now.timestamp() + 600,
+                    reset_at: now.as_second() + 600,
                 }),
                 secondary_window: None,
             }),
@@ -1295,7 +1302,7 @@ mod tests {
                     primary_window: Some(RateLimitWindowSnapshot {
                         used_percent: 60.0,
                         limit_window_seconds: 3600,
-                        reset_at: now.timestamp() + 900,
+                        reset_at: now.as_second() + 900,
                     }),
                     secondary_window: None,
                 }),
@@ -1314,18 +1321,18 @@ mod tests {
     #[test]
     fn usage_lines_label_dual_windows_for_single_bucket() {
         let _plain = set_plain_guard(true);
-        let now = Local::now();
+        let now = Timestamp::now();
         let payload = UsagePayload {
             rate_limit: Some(RateLimitDetails {
                 primary_window: Some(RateLimitWindowSnapshot {
                     used_percent: 20.0,
                     limit_window_seconds: 18000,
-                    reset_at: now.timestamp() + 600,
+                    reset_at: now.as_second() + 600,
                 }),
                 secondary_window: Some(RateLimitWindowSnapshot {
                     used_percent: 50.0,
                     limit_window_seconds: 604800,
-                    reset_at: now.timestamp() + 3600,
+                    reset_at: now.as_second() + 3600,
                 }),
             }),
             additional_rate_limits: None,
@@ -1379,16 +1386,17 @@ mod tests {
 
     #[test]
     fn format_reset_timestamp_helpers() {
-        use chrono::Timelike;
-        let now = Local::now()
-            .with_hour(12)
-            .and_then(|value| value.with_minute(0))
-            .and_then(|value| value.with_second(0))
-            .and_then(|value| value.with_nanosecond(0))
-            .expect("valid midday");
-        let same_day = format_reset_timestamp(now.timestamp() + 60, now).expect("same day");
+        let now = jiff::Zoned::now()
+            .with()
+            .hour(12)
+            .minute(0)
+            .second(0)
+            .build()
+            .unwrap()
+            .timestamp();
+        let same_day = format_reset_timestamp(now.as_second() + 60, now).expect("same day");
         let cross_day =
-            format_reset_timestamp(now.timestamp() + 60 * 60 * 24, now).expect("cross day");
+            format_reset_timestamp(now.as_second() + 60 * 60 * 24, now).expect("cross day");
         assert!(same_day.contains(':'));
         assert!(!same_day.contains(" on "));
         assert!(cross_day.contains(" on "));

@@ -4,7 +4,6 @@ use crate::test_utils::{
     ENV_MUTEX, build_id_token, http_ok_response, make_paths, set_env_guard, spawn_server,
 };
 use crate::usage::{UsageFetchError, UsageSnapshotBucket, UsageSnapshotWindow};
-use chrono::{Local, TimeZone};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -16,7 +15,7 @@ fn ctx(root: &Path, show_usage: bool, show_id: bool, use_color: bool) -> ListCtx
     ListCtx {
         base_url: None,
         base_url_error: None,
-        now: Local.timestamp_opt(1_750_000_000, 0).single().unwrap(),
+        now: Timestamp::from_second(1_750_000_000).unwrap(),
         show_usage,
         show_current_marker: true,
         show_id,
@@ -220,7 +219,7 @@ fn compact_renderer_formats_buckets_warnings_and_errors() {
     );
 
     let unknown = bucket("Unknown", Some(window(-1, 0)), None);
-    assert!(format_compact_bucket(&unknown, Local::now()).contains("unknown window"));
+    assert!(format_compact_bucket(&unknown, Timestamp::now()).contains("unknown window"));
 }
 
 #[test]
