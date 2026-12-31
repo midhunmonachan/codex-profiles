@@ -28,6 +28,17 @@ Active commits use auth.json.lock with a five-second timeout. Symlinked auth
 or lock files are refused. Close clients before switching since a running
 client can still have old credentials in memory.
 
+An existing unreadable or incomplete login blocks a load, even with
+`--force`. If the file is missing, loading a saved profile still works.
+Status stops before usage requests when migration fails or the index is
+newer than supported. Listing can still show profiles without labels for
+diagnosis. Saving a labeled profile keeps its ID and label.
+
+For an inactive linked login, status uses the native grant for the same
+owner, user and workspace. After refresh it commits the linked login first
+and then copies that login into the saved profile. These are two separate
+file writes. A failed second write leaves the native copy authoritative.
+
 Stored OAuth client IDs take priority. Only the official issuer is accepted
 automatically. For another issuer the configured refresh URL must match its
 token endpoint. An imported file cannot choose a new network destination.

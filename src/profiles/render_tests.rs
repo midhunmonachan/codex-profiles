@@ -428,12 +428,11 @@ fn make_entry_and_current_handle_missing_files_errors_and_unsaved_profiles() {
     assert!(missing.error_summary.unwrap().contains("missing"));
 
     let paths = make_paths(dir.path());
-    assert!(make_current(&paths, None, &Labels::new(), &BTreeMap::new(), &plain_ctx,).is_none());
+    assert!(make_current(&paths, &Labels::new(), &BTreeMap::new(), &plain_ctx,).is_none());
 
     fs::create_dir_all(&paths.codex).unwrap();
     fs::write(&paths.auth, "not-json").unwrap();
-    let read_error =
-        make_current(&paths, None, &Labels::new(), &BTreeMap::new(), &plain_ctx).unwrap();
+    let read_error = make_current(&paths, &Labels::new(), &BTreeMap::new(), &plain_ctx).unwrap();
     assert!(read_error.error_summary.is_some());
 
     let current = token_set(
@@ -465,7 +464,7 @@ fn make_entry_and_current_handle_missing_files_errors_and_unsaved_profiles() {
             Some("a"),
         )),
     );
-    let unmatched = make_current(&paths, Some("other"), &Labels::new(), &map, &plain_ctx).unwrap();
+    let unmatched = make_current(&paths, &Labels::new(), &map, &plain_ctx).unwrap();
     assert!(unmatched.id.is_none());
     assert!(!unmatched.warnings.is_empty());
 
@@ -479,27 +478,12 @@ fn make_entry_and_current_handle_missing_files_errors_and_unsaved_profiles() {
             refresh_token: None,
         }),
     );
-    let absent_hint = make_current(
-        &paths,
-        Some("missing-hint"),
-        &Labels::new(),
-        &hint_map,
-        &plain_ctx,
-    )
-    .unwrap();
-    assert!(absent_hint.id.is_none());
-    let candidate_without_identity = make_current(
-        &paths,
-        Some("no-identity"),
-        &Labels::new(),
-        &hint_map,
-        &plain_ctx,
-    )
-    .unwrap();
+    let candidate_without_identity =
+        make_current(&paths, &Labels::new(), &hint_map, &plain_ctx).unwrap();
     assert!(candidate_without_identity.id.is_none());
 
     plain_ctx.use_color = true;
-    let colored = make_current(&paths, None, &Labels::new(), &BTreeMap::new(), &plain_ctx).unwrap();
+    let colored = make_current(&paths, &Labels::new(), &BTreeMap::new(), &plain_ctx).unwrap();
     assert!(colored.details.len() >= 2);
 }
 
@@ -685,7 +669,6 @@ fn empty_list_and_status_dispatches_are_stable() {
     let result = make_selected_current_entry(
         &paths,
         "missing",
-        None,
         &Labels::new(),
         &BTreeMap::new(),
         &context,
@@ -800,7 +783,6 @@ fn list_and_status_render_current_saved_and_selected_profiles() {
     let result = make_selected_current_entry(
         &paths,
         "saved-other",
-        Some("saved-other"),
         &Labels::new(),
         &stale_map,
         &ctx(dir.path(), false, false, false),
@@ -1044,7 +1026,6 @@ fn selected_current_entry_reports_missing_active_file() {
     let result = make_selected_current_entry(
         &paths,
         "missing",
-        Some("missing"),
         &Labels::new(),
         &BTreeMap::new(),
         &ctx(dir.path(), false, false, false),
@@ -1267,14 +1248,7 @@ fn make_current_reports_sync_failure_after_status_refresh() {
     status_ctx.base_url = Some(usage_url);
     let mut tokens_map = BTreeMap::new();
     tokens_map.insert("saved".to_string(), Ok(initial));
-    let entry = make_current(
-        &paths,
-        Some("saved"),
-        &Labels::new(),
-        &tokens_map,
-        &status_ctx,
-    )
-    .unwrap();
+    let entry = make_current(&paths, &Labels::new(), &tokens_map, &status_ctx).unwrap();
     assert!(entry.error_summary.unwrap().contains("Error"));
     assert_eq!(entry.usage.unwrap().state, "error");
 }

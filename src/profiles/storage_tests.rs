@@ -899,14 +899,9 @@ fn prompt_result_errors_remain_actionable() {
 }
 
 #[test]
-fn copying_a_missing_profile_reports_action_and_destination() {
+fn copying_a_missing_profile_leaves_active_login_untouched() {
     let (_dir, paths) = setup();
-    let error = copy_profile(
-        &paths.profiles.join("missing.json"),
-        &paths.auth,
-        PROFILE_COPY_CONTEXT_LOAD,
-    )
-    .unwrap_err();
+    let error = sessions::load(&paths.profiles.join("missing.json"), &paths.auth).unwrap_err();
     assert!(error.contains(PROFILE_COPY_CONTEXT_LOAD));
     assert!(error.contains(paths.auth.to_str().unwrap()));
     assert!(!paths.auth.exists());

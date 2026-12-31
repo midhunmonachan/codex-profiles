@@ -116,7 +116,16 @@ pub struct ProfileIdentityKey {
 }
 
 pub fn read_tokens(path: &Path) -> Result<Tokens, String> {
-    let auth = read_auth_file(path)?;
+    auth_tokens(path, read_auth_file(path)?)
+}
+
+pub(crate) fn document_tokens(path: &Path, value: &serde_json::Value) -> Result<Tokens, String> {
+    let auth = serde_json::from_value(value.clone())
+        .map_err(|_| crate::msg1(AUTH_ERR_MISSING_TOKENS, path.display()))?;
+    auth_tokens(path, resolve_auth_file_mode(value, auth)?)
+}
+
+fn auth_tokens(path: &Path, auth: AuthFile) -> Result<Tokens, String> {
     if let Some(tokens) = auth.tokens {
         return Ok(tokens);
     }
@@ -472,8 +481,11 @@ struct RefreshResponse {
 pub fn refresh_profile_tokens(path: &Path, tokens: &mut Tokens) -> Result<(), String> {
     let initial_contents = std::fs::read_to_string(path)
         .map_err(|err| crate::msg2(AUTH_ERR_READ, path.display(), err))?;
-    let disk_tokens = read_tokens(path)?;
-    if !same_refresh_state(&disk_tokens, tokens) {
+    ensure_file_auth_store(path)?;
+    let document: serde_json::Value = serde_json::from_str(&initial_contents)
+        .map_err(|_| AUTH_ERR_REFRESH_STATE_CHANGED.to_string())?;
+    let disk_tokens = document_tokens(path, &document)?;
+    if disk_tokens != *tokens {
         if same_profile_refresh_target(&disk_tokens, tokens) {
             *tokens = disk_tokens;
             return Ok(());
@@ -481,16 +493,7 @@ pub fn refresh_profile_tokens(path: &Path, tokens: &mut Tokens) -> Result<(), St
         return Err(AUTH_ERR_REFRESH_STATE_CHANGED.to_string());
     }
 
-    let refresh_token = tokens
-        .refresh_token
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AUTH_ERR_PROFILE_NO_REFRESH_TOKEN.to_string())?;
-    let document: serde_json::Value = serde_json::from_str(&initial_contents)
-        .map_err(|_| AUTH_ERR_REFRESH_STATE_CHANGED.to_string())?;
-    let client = refresh_client(&document)?;
-    let refreshed = request_refresh(refresh_token, client)?;
-    validate_refresh_response(&refreshed)?;
+    let refreshed = refresh_grant(&document, tokens)?;
 
     let _commit = lock_auth(path)?;
     // The request can take long enough for Codex login, load, or another
@@ -514,13 +517,6 @@ pub fn refresh_profile_tokens(path: &Path, tokens: &mut Tokens) -> Result<(), St
     update_auth_tokens(path, &latest_contents, &refreshed)?;
     *tokens = next_tokens;
     Ok(())
-}
-
-fn same_refresh_state(left: &Tokens, right: &Tokens) -> bool {
-    left.account_id == right.account_id
-        && left.id_token == right.id_token
-        && left.access_token == right.access_token
-        && left.refresh_token == right.refresh_token
 }
 
 fn same_auth_document_context(left: &str, right: &str) -> bool {
@@ -743,6 +739,26 @@ fn validate_refresh_response(refreshed: &RefreshResponse) -> Result<(), String> 
     Ok(())
 }
 
+fn refresh_grant(document: &serde_json::Value, tokens: &Tokens) -> Result<RefreshResponse, String> {
+    let refresh_token = tokens
+        .refresh_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AUTH_ERR_PROFILE_NO_REFRESH_TOKEN.to_string())?;
+    let refreshed = request_refresh(refresh_token, refresh_client(document)?)?;
+    validate_refresh_response(&refreshed)?;
+    Ok(refreshed)
+}
+
+pub(crate) fn refresh_linked_grant(
+    path: &Path,
+    document: &mut serde_json::Value,
+    tokens: &Tokens,
+) -> Result<(), String> {
+    let refreshed = refresh_grant(document, tokens)?;
+    merge_refresh(path, document, &refreshed)
+}
+
 fn update_auth_tokens(
     path: &Path,
     expected_contents: &str,
@@ -753,6 +769,25 @@ fn update_auth_tokens(
     let mut value: serde_json::Value = serde_json::from_str(&contents)
         .map_err(|err| crate::msg2(AUTH_ERR_INVALID_JSON, path.display(), err))?;
 
+    merge_refresh(path, &mut value, refreshed)?;
+    // Keep the final read-modify-write conditional as well as the pre-request
+    // check. Compare the complete document so an auth-mode or provider change
+    // with identical token fields cannot be overwritten by a stale refresh.
+    if contents != expected_contents {
+        return Err(AUTH_ERR_REFRESH_STATE_CHANGED.to_string());
+    }
+
+    let json =
+        serde_json::to_string_pretty(&value).expect("serde_json::Value is always serializable");
+    write_atomic_private(path, format!("{json}\n").as_bytes())
+        .map_err(|err| crate::msg2(AUTH_ERR_WRITE_AUTH, path.display(), err))
+}
+
+fn merge_refresh(
+    path: &Path,
+    value: &mut serde_json::Value,
+    refreshed: &RefreshResponse,
+) -> Result<(), String> {
     let Some(root) = value.as_object_mut() else {
         return Err(crate::msg1(AUTH_ERR_INVALID_JSON_OBJECT, path.display()));
     };
@@ -763,39 +798,20 @@ fn update_auth_tokens(
         return Err(crate::msg1(AUTH_ERR_INVALID_TOKENS_OBJECT, path.display()));
     };
 
-    // Keep the final read-modify-write conditional as well as the pre-request
-    // check. Compare the complete document so an auth-mode or provider change
-    // with identical token fields cannot be overwritten by a stale refresh.
-    if contents != expected_contents {
-        return Err(AUTH_ERR_REFRESH_STATE_CHANGED.to_string());
+    for (key, field) in [
+        ("id_token", &refreshed.id_token),
+        ("access_token", &refreshed.access_token),
+        ("refresh_token", &refreshed.refresh_token),
+    ] {
+        if let Some(text) = field {
+            tokens_map.insert(key.into(), serde_json::Value::String(text.clone()));
+        }
     }
-
-    let _ = refreshed.id_token.as_ref().inspect(|id_token| {
-        tokens_map.insert(
-            "id_token".to_string(),
-            serde_json::Value::String((*id_token).clone()),
-        );
-    });
-    let _ = refreshed.access_token.as_ref().inspect(|access_token| {
-        tokens_map.insert(
-            "access_token".to_string(),
-            serde_json::Value::String((*access_token).clone()),
-        );
-    });
-    let _ = refreshed.refresh_token.as_ref().inspect(|refresh_token| {
-        tokens_map.insert(
-            "refresh_token".to_string(),
-            serde_json::Value::String((*refresh_token).clone()),
-        );
-    });
     root.insert(
-        "last_refresh".to_string(),
+        "last_refresh".into(),
         serde_json::json!(jiff::Timestamp::now().to_string()),
     );
-    let json =
-        serde_json::to_string_pretty(&value).expect("serde_json::Value is always serializable");
-    write_atomic_private(path, format!("{json}\n").as_bytes())
-        .map_err(|err| crate::msg2(AUTH_ERR_WRITE_AUTH, path.display(), err))
+    Ok(())
 }
 
 fn refresh_token_url() -> String {

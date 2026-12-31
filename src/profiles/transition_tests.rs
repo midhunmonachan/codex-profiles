@@ -301,14 +301,7 @@ fn status_resolves_duplicate_alias_from_exact_active_tokens() {
         Some("alias-b")
     );
     let ctx = ListCtx::new(&paths, false, true, false);
-    let entry = make_current(
-        &paths,
-        Some("alias-a"),
-        &snapshot.labels,
-        &snapshot.tokens,
-        &ctx,
-    )
-    .unwrap();
+    let entry = make_current(&paths, &snapshot.labels, &snapshot.tokens, &ctx).unwrap();
     assert_eq!(entry.id.as_deref(), Some("alias-b"));
 }
 
@@ -324,7 +317,6 @@ fn incomplete_active_auth_does_not_resolve_to_a_saved_alias() {
         refresh_token: None,
     };
     assert!(pick_cached_profile_id(&saved, &incomplete).is_none());
-    assert!(!cached_profile_id_is_ambiguous(&saved, &incomplete));
 }
 
 #[test]

@@ -94,7 +94,14 @@ pub fn save_profile(paths: &Paths, label: Option<String>, json: bool) -> Result<
     }
 
     let target = profile_path_for_id(&paths.profiles, &id);
-    copy_profile(&paths.auth, &target, PROFILE_COPY_CONTEXT_SAVE)?;
+    sessions::save(&paths.auth, &target).map_err(|err| {
+        crate::msg3(
+            PROFILE_ERR_COPY_CONTEXT,
+            PROFILE_COPY_CONTEXT_SAVE,
+            target.display(),
+            err,
+        )
+    })?;
 
     let label_display = label_for_id(&store.labels, &id);
     update_profiles_index_entry(
@@ -427,6 +434,13 @@ pub fn load_profile(
     let use_color_out = use_color_stdout();
     let mut expected_active_tokens = read_tokens_opt(&paths.auth);
     let mut expected_active_auth = read_auth_contents_opt(&paths.auth);
+    if expected_active_auth.is_some()
+        && expected_active_tokens.as_ref().is_none_or(|t| {
+            !is_api_key_profile(t) && (token_account_id(t).is_none() || t.access_token.is_none())
+        })
+    {
+        return Err("Cannot load over an unreadable or incomplete Codex login. Recover auth.json or sign in again first.".into());
+    }
     let no_profiles = format_no_profiles(paths, use_color_err);
     let (mut snapshot, mut ordered) = load_snapshot_ordered(paths, true, &no_profiles)?;
 
@@ -539,7 +553,7 @@ fn copy_selected_profile(paths: &Paths, selected_id: &str, use_color: bool) -> R
     if !source.is_file() {
         return Err(profile_not_found(use_color));
     }
-    copy_profile(&source, &paths.auth, PROFILE_COPY_CONTEXT_LOAD)
+    sessions::load(&source, &paths.auth)
 }
 
 fn loaded_profile_json(
@@ -633,13 +647,7 @@ pub fn list_profiles(paths: &Paths, json: bool, show_id: bool) -> Result<(), Str
     let ctx = ListCtx::new(paths, false, true, show_id);
 
     let ordered = ordered_profile_ids(&snapshot, current_saved_id.as_deref());
-    let current_entry = make_current(
-        paths,
-        current_saved_id.as_deref(),
-        &snapshot.labels,
-        &snapshot.tokens,
-        &ctx,
-    );
+    let current_entry = make_current(paths, &snapshot.labels, &snapshot.tokens, &ctx);
     let has_saved = !ordered.is_empty();
     if !has_saved {
         if json {
@@ -721,15 +729,14 @@ fn status_current_profile(paths: &Paths, json: bool) -> Result<(), String> {
 }
 
 fn current_status_entry(paths: &Paths, json: bool) -> Result<(Option<Entry>, ListCtx), String> {
-    let snapshot = load_snapshot(paths, false)?;
-    let current_saved_id = current_saved_id(paths, &snapshot.tokens);
+    let snapshot = load_snapshot(paths, true)?;
     let mut ctx = ListCtx::new(paths, true, false, false);
     if json {
         ctx.use_color = false;
     }
     let labels = &snapshot.labels;
     let tokens_map = &snapshot.tokens;
-    let current = make_current(paths, current_saved_id.as_deref(), labels, tokens_map, &ctx);
+    let current = make_current(paths, labels, tokens_map, &ctx);
     Ok((current, ctx))
 }
 
@@ -762,7 +769,7 @@ fn status_selected_profile(
 ) -> Result<(), String> {
     let use_color = use_color_stdout();
     let no_profiles = format_no_profiles(paths, use_color);
-    let (snapshot, ordered) = match load_snapshot_ordered(paths, false, &no_profiles) {
+    let (snapshot, ordered) = match load_snapshot_ordered(paths, true, &no_profiles) {
         Ok(result) => result,
         Err(message) => {
             if message == no_profiles {
@@ -802,7 +809,6 @@ fn status_selected_profile(
         vec![make_selected_current_entry(
             paths,
             &selected.id,
-            current_saved_id.as_deref(),
             &snapshot.labels,
             &snapshot.tokens,
             &ctx,
@@ -835,12 +841,11 @@ fn status_selected_profile(
 fn make_selected_current_entry(
     paths: &Paths,
     selected_id: &str,
-    current_saved_id: Option<&str>,
     labels: &Labels,
     tokens_map: &BTreeMap<String, Result<Tokens, String>>,
     ctx: &ListCtx,
 ) -> Result<Entry, String> {
-    let Some(entry) = make_current(paths, current_saved_id, labels, tokens_map, ctx) else {
+    let Some(entry) = make_current(paths, labels, tokens_map, ctx) else {
         return Err(profile_not_found(use_color_stderr()));
     };
     if entry.id.as_deref() != Some(selected_id) {
@@ -850,7 +855,7 @@ fn make_selected_current_entry(
 }
 
 fn status_all_profiles(paths: &Paths, compact: bool, json: bool) -> Result<(), String> {
-    let snapshot = load_snapshot(paths, false)?;
+    let snapshot = load_snapshot(paths, true)?;
     let current_saved_id = current_saved_id(paths, &snapshot.tokens);
     let mut ctx = ListCtx::new(paths, true, true, false);
     if json {
@@ -864,15 +869,7 @@ fn status_all_profiles(paths: &Paths, compact: bool, json: bool) -> Result<(), S
         .collect();
 
     let (current_entry, mut list_entries) = rayon::join(
-        || {
-            make_current(
-                paths,
-                current_saved_id.as_deref(),
-                &snapshot.labels,
-                &snapshot.tokens,
-                &ctx,
-            )
-        },
+        || make_current(paths, &snapshot.labels, &snapshot.tokens, &ctx),
         || make_entries(&filtered, &snapshot, None, &ctx),
     );
 
@@ -987,24 +984,47 @@ fn has_legacy_schema(contents: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn read_profiles_index(paths: &Paths) -> Result<ProfilesIndex, String> {
-    if !paths.profiles_index.exists() {
+/// Open the store under profiles.lock. Only this boundary and doctor --fix
+/// may migrate an older index. Plain decoding never writes to disk.
+pub(crate) fn open_profiles_index(paths: &Paths) -> Result<ProfilesIndex, String> {
+    let Some(contents) = index_contents(paths)? else {
         return Ok(ProfilesIndex::default());
-    }
-    let contents = fs::read_to_string(&paths.profiles_index)
-        .map_err(|err| crate::msg2(PROFILE_ERR_READ_INDEX, paths.profiles_index.display(), err))?;
-    let mut index: ProfilesIndex = serde_json::from_str(&contents).map_err(|_| {
-        crate::msg1(
-            PROFILE_ERR_INDEX_INVALID_JSON,
-            paths.profiles_index.display(),
-        )
-    })?;
+    };
+    let mut index = decode_index(paths, &contents)?;
     sessions::migrate(paths, &mut index, &contents)?;
     Ok(index)
 }
 
+fn decode_index(paths: &Paths, contents: &str) -> Result<ProfilesIndex, String> {
+    serde_json::from_str(contents).map_err(|_| {
+        crate::msg1(
+            PROFILE_ERR_INDEX_INVALID_JSON,
+            paths.profiles_index.display(),
+        )
+    })
+}
+
+fn index_contents(paths: &Paths) -> Result<Option<String>, String> {
+    match fs::read_to_string(&paths.profiles_index) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::msg2(
+            PROFILE_ERR_READ_INDEX,
+            paths.profiles_index.display(),
+            e,
+        )),
+    }
+}
+
+fn read_profiles_index(paths: &Paths) -> Result<ProfilesIndex, String> {
+    index_contents(paths)?.map_or_else(
+        || Ok(ProfilesIndex::default()),
+        |raw| decode_index(paths, &raw),
+    )
+}
+
 pub(crate) fn read_profiles_index_relaxed(paths: &Paths) -> ProfilesIndex {
-    match read_profiles_index(paths) {
+    match open_profiles_index(paths) {
         Ok(index) => index,
         Err(err) => {
             let normalized = normalize_error(&err);
@@ -1028,7 +1048,6 @@ pub(crate) fn repair_profiles_metadata(paths: &Paths) -> Result<Vec<String>, Str
     let had_index = paths.profiles_index.exists();
     let mut repairs = Vec::new();
     let mut should_write = false;
-    let mut normalized_index = false;
     let mut index = if !had_index {
         should_write = true;
         repairs.push("Initialized profiles index".to_string());
@@ -1037,15 +1056,9 @@ pub(crate) fn repair_profiles_metadata(paths: &Paths) -> Result<Vec<String>, Str
         let contents = fs::read_to_string(&paths.profiles_index).map_err(|err| {
             crate::msg2(PROFILE_ERR_READ_INDEX, paths.profiles_index.display(), err)
         })?;
-        let had_legacy_schema = has_legacy_schema(&contents);
-        match serde_json::from_str::<ProfilesIndex>(&contents) {
+        match decode_index(paths, &contents) {
             Ok(mut index) => {
-                if index.version != PROFILES_INDEX_VERSION || had_legacy_schema {
-                    sessions::migrate(paths, &mut index, &contents)?;
-                    normalized_index = true;
-                }
-                if normalized_index {
-                    should_write = true;
+                if sessions::migrate(paths, &mut index, &contents)? {
                     repairs.push("Normalized profiles index format".to_string());
                 }
                 index
@@ -1430,17 +1443,15 @@ pub(crate) fn resolve_save_id(
     let identity =
         extract_profile_identity(tokens).ok_or_else(|| AUTH_ERR_INCOMPLETE_ACCOUNT.to_string())?;
     let (desired_base, desired, candidates) = desired_candidates(paths, &identity, &email, &plan)?;
-    // Keep canonical naming for unlabeled aliases of the same workspace.
-    // A labeled alias must not be displaced by a guess after token rotation.
-    if candidates.len() > 1
-        && candidates.iter().any(|id| {
-            profiles_index
-                .profiles
-                .get(id)
-                .is_some_and(|entry| entry.label.is_some())
-        })
-    {
-        return resolve_sync_id(paths, profiles_index, tokens)?
+    // Labeled IDs are stable across migration and token rotation. Only
+    // unlabeled profiles use the legacy canonical rename behavior.
+    if candidates.iter().any(|id| {
+        profiles_index
+            .profiles
+            .get(id)
+            .is_some_and(|entry| entry.label.is_some())
+    }) {
+        return select_sync_candidate(paths, tokens, &desired, &candidates)?
             .ok_or_else(|| AUTH_ERR_AMBIGUOUS_SAVED_PROFILES.to_string());
     }
     if let Some(primary) = pick_primary(&candidates).filter(|primary| primary != &desired) {
@@ -1461,6 +1472,18 @@ pub(crate) fn resolve_sync_id(
         return Ok(None);
     };
     let (_, desired, candidates) = desired_candidates(paths, &identity, &email, &plan)?;
+    select_sync_candidate(paths, tokens, &desired, &candidates)
+}
+
+fn select_sync_candidate(
+    paths: &Paths,
+    tokens: &Tokens,
+    desired: &str,
+    candidates: &[String],
+) -> Result<Option<String>, String> {
+    if candidates.len() <= 1 {
+        return Ok(candidates.first().cloned());
+    }
     let exact_candidates: Vec<String> = candidates
         .iter()
         .filter_map(|id| {
@@ -1471,19 +1494,13 @@ pub(crate) fn resolve_sync_id(
                 .map(|_| id.clone())
         })
         .collect();
-    if exact_candidates.iter().any(|id| id == &desired) {
-        return Ok(Some(desired));
+    if exact_candidates.iter().any(|id| id == desired) {
+        return Ok(Some(desired.to_owned()));
     }
     if let Some(exact) = pick_primary(&exact_candidates) {
         return Ok(Some(exact));
     }
-    if candidates.len() > 1 {
-        // Several saved aliases have the same identity, but none contains the
-        // active token set. Choosing one by filename would overwrite an
-        // unrelated alias while preserving the active account.
-        return Err(AUTH_ERR_AMBIGUOUS_SAVED_PROFILES.to_string());
-    }
-    Ok(candidates.first().cloned())
+    Err(AUTH_ERR_AMBIGUOUS_SAVED_PROFILES.to_string())
 }
 
 pub(crate) fn cached_profile_ids(
@@ -1710,8 +1727,7 @@ fn read_auth_contents_opt(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn sync_profile(paths: &Paths, target: &Path) -> Result<(), String> {
-    sessions::transfer(&paths.auth, target, false)
-        .map_err(|err| crate::msg1(PROFILE_ERR_SYNC_CURRENT, err))
+    sessions::save(&paths.auth, target).map_err(|err| crate::msg1(PROFILE_ERR_SYNC_CURRENT, err))
 }
 
 fn refresh_profile_tokens_for_status(
@@ -1720,6 +1736,14 @@ fn refresh_profile_tokens_for_status(
 ) -> Result<(), String> {
     let lock_paths = paths_for_profile_source(source_path)?;
     let _lock = lock_usage(&lock_paths)?;
+    // The store can change between the status snapshot and a 401 response.
+    if read_profiles_index(&lock_paths)?.version != PROFILES_INDEX_VERSION {
+        return Err(AUTH_ERR_REFRESH_STATE_CHANGED.into());
+    }
+    if source_path != lock_paths.auth && sessions::refresh_linked(&lock_paths, source_path, tokens)?
+    {
+        return Ok(());
+    }
     crate::auth::refresh_profile_tokens(source_path, tokens)
 }
 
@@ -1778,15 +1802,14 @@ fn paths_for_profile_source(source_path: &Path) -> Result<Paths, String> {
 
 pub(crate) fn load_snapshot(paths: &Paths, strict_labels: bool) -> Result<Snapshot, String> {
     let _lock = lock_usage(paths)?;
-    let tokens = load_profile_tokens_map(paths)?;
-    let ids: HashSet<String> = tokens.keys().cloned().collect();
     let mut index = if strict_labels {
-        read_profiles_index(paths)?
+        open_profiles_index(paths)?
     } else {
         read_profiles_index_relaxed(paths)
     };
-    let _ = prune_profiles_index(&mut index, &paths.profiles);
-    for id in &ids {
+    let tokens = load_profile_tokens_map(paths)?;
+    index.profiles.retain(|id, _| tokens.contains_key(id));
+    for id in tokens.keys() {
         index.profiles.entry(id.clone()).or_default();
     }
     let labels = labels_from_index(&index);
@@ -1838,23 +1861,6 @@ fn pick_cached_profile_id(
         .or_else(|| (candidates.len() == 1).then(|| candidates[0].clone()))
 }
 
-fn cached_profile_id_is_ambiguous(
-    tokens_map: &BTreeMap<String, Result<Tokens, String>>,
-    tokens: &Tokens,
-) -> bool {
-    let Some(identity) = extract_profile_identity(tokens) else {
-        return false;
-    };
-    let candidates = cached_profile_ids(tokens_map, &identity);
-    candidates.len() > 1
-        && !candidates.iter().any(|id| {
-            tokens_map
-                .get(id)
-                .and_then(|result| result.as_ref().ok())
-                .is_some_and(|candidate| candidate == tokens)
-        })
-}
-
 pub(crate) struct ProfileStore {
     _lock: UsageLock,
     pub(crate) labels: Labels,
@@ -1864,7 +1870,7 @@ pub(crate) struct ProfileStore {
 impl ProfileStore {
     pub(crate) fn load(paths: &Paths) -> Result<Self, String> {
         let lock = lock_usage(paths)?;
-        let mut profiles_index = read_profiles_index(paths).map_err(|err| {
+        let mut profiles_index = open_profiles_index(paths).map_err(|err| {
             format!("{err} (run `doctor --fix` to repair profiles metadata before retrying)")
         })?;
         let _ = prune_profiles_index(&mut profiles_index, &paths.profiles);
@@ -1969,11 +1975,6 @@ fn ordered_profile_ids(snapshot: &Snapshot, current_saved_id: Option<&str>) -> V
         .collect();
     keyed.sort_by(|left, right| left.1.cmp(&right.1));
     keyed.into_iter().map(|(id, _)| id).collect()
-}
-
-fn copy_profile(source: &Path, dest: &Path, context: &str) -> Result<(), String> {
-    sessions::transfer(source, dest, context == PROFILE_COPY_CONTEXT_LOAD)
-        .map_err(|err| crate::msg3(PROFILE_ERR_COPY_CONTEXT, context, dest.display(), err))
 }
 
 fn make_candidates(paths: &Paths, snapshot: &Snapshot, ordered: &[String]) -> Vec<Candidate> {
@@ -2849,7 +2850,6 @@ fn usage_concurrency() -> usize {
 
 fn make_current(
     paths: &Paths,
-    current_saved_id: Option<&str>,
     labels: &Labels,
     tokens_map: &BTreeMap<String, Result<Tokens, String>>,
     ctx: &ListCtx,
@@ -2871,25 +2871,10 @@ fn make_current(
             ));
         }
     };
-    let ambiguous_saved_id = cached_profile_id_is_ambiguous(tokens_map, &tokens);
+    // Always resolve against the freshly read active login. An old selection
+    // hint cannot disambiguate a rotated grant or a concurrent account switch.
     let resolved_saved_id = pick_cached_profile_id(tokens_map, &tokens);
-    // The auth file is the fresh source of truth. A snapshot hint can only be
-    // used when its cached profile still has the same identity; otherwise a
-    // concurrent load could make us sync account B into saved profile A.
-    let fresh_identity = extract_profile_identity(&tokens);
-    let effective_saved_id = (!ambiguous_saved_id).then_some(()).and_then(|_| {
-        resolved_saved_id.as_deref().or_else(|| {
-            current_saved_id.filter(|id| {
-                let Some(Ok(candidate)) = tokens_map.get(*id) else {
-                    return false;
-                };
-                match (fresh_identity.as_ref(), extract_profile_identity(candidate)) {
-                    (Some(fresh), Some(candidate)) => fresh == &candidate,
-                    _ => false,
-                }
-            })
-        })
-    });
+    let effective_saved_id = resolved_saved_id.as_deref();
     let label = effective_saved_id.and_then(|id| label_for_id(labels, id));
     let use_color = ctx.use_color;
     let label_value = label.clone();
@@ -3629,14 +3614,8 @@ mod tests {
         );
         let ctx = ListCtx::new(&paths, false, false, false);
 
-        let result = make_selected_current_entry(
-            &paths,
-            "alpha",
-            Some("alpha"),
-            &Labels::new(),
-            &tokens_map,
-            &ctx,
-        );
+        let result =
+            make_selected_current_entry(&paths, "alpha", &Labels::new(), &tokens_map, &ctx);
         let error = result
             .err()
             .expect("stale current profile hint was accepted");

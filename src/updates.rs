@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
-use crate::{Paths, lock_usage, read_profiles_index, write_atomic, write_profiles_index};
+use crate::{Paths, lock_usage, open_profiles_index, write_atomic};
 use crate::{
     UPDATE_ERR_PERSIST_DISMISSAL, UPDATE_ERR_READ_CHOICE, UPDATE_ERR_REFRESH_VERSION,
     UPDATE_ERR_SHOW_PROMPT, UPDATE_NON_TTY_RUN, UPDATE_OPTION_NOW, UPDATE_OPTION_SKIP,
@@ -543,9 +543,9 @@ fn read_legacy_update_cache(paths: &Paths) -> Result<Option<UpdateCache>, String
     };
     let cache = serde_json::from_value::<UpdateCache>(value.clone()).map_err(|e| e.to_string())?;
     let _lock = lock_usage(paths)?;
-    if let Ok(index) = read_profiles_index(paths) {
-        let _ = write_profiles_index(paths, &index);
-    }
+    // A valid update cache is usable even if the separate profile metadata
+    // needs repair. Store operations still surface the migration error.
+    let _ = open_profiles_index(paths);
     Ok(Some(cache))
 }
 

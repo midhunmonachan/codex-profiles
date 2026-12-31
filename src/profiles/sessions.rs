@@ -51,61 +51,141 @@ fn activate(mut current: Value, mut chosen: Value) -> Result<Value, String> {
             "Switch in Codex first. Loading an API key would remove linked ChatGPT logins.".into(),
         );
     }
-    let (selected, user) = owner(&chosen)?;
+    linked.push(current);
+    if let Some(pos) = matching_login(&linked, &chosen)? {
+        // The linked login may have rotated since this profile was saved.
+        chosen = linked.remove(pos);
+    }
+    chosen["other_sessions"] = Value::Array(linked);
+    Ok(chosen)
+}
+
+fn matching_login(linked: &[Value], chosen: &Value) -> Result<Option<usize>, String> {
+    let (selected, user) = owner(chosen)?;
     let mut ids = HashSet::new();
     let mut found = None;
-    linked.push(current);
     for (pos, login) in linked.iter().enumerate() {
         let (id, linked_user) = owner(login)?;
         if !ids.insert(id.clone()) {
             return Err("Ambiguous Codex sessions. Switch in Codex first.".into());
         }
         if id == selected {
-            if linked_user != user {
-                return Err("Conflicting Codex login owners.".into());
+            if linked_user != user
+                || login["tokens"]["account_id"] != chosen["tokens"]["account_id"]
+            {
+                return Err("Conflicting owner or workspace. Switch in Codex first.".into());
             }
             found = Some(pos);
         }
     }
-    if let Some(pos) = found {
-        let native = linked.remove(pos);
-        if native["tokens"]["account_id"] != chosen["tokens"]["account_id"] {
-            return Err(
-                "This login has a different active workspace. Switch workspaces in Codex first."
-                    .into(),
-            );
-        }
-        // The linked login may have rotated since this profile was saved.
-        chosen = native;
-    }
-    chosen["other_sessions"] = Value::Array(linked);
-    Ok(chosen)
+    Ok(found)
 }
 
-pub(super) fn transfer(source: &Path, dest: &Path, loading: bool) -> Result<(), String> {
+pub(super) fn save(source: &Path, dest: &Path) -> Result<(), String> {
+    crate::common::copy_atomic(source, dest, isolated_bytes)
+}
+
+fn isolated_bytes(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut doc: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if isolate(&mut doc)? {
+        Ok(serde_json::to_vec_pretty(&doc).unwrap())
+    } else {
+        Ok(bytes)
+    }
+}
+
+pub(super) fn load(source: &Path, dest: &Path) -> Result<(), String> {
     crate::common::copy_atomic(source, dest, |bytes| {
-        let mut doc: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let mut changed = isolate(&mut doc)?;
-        if loading {
-            match fs::read(dest) {
-                Ok(raw) => {
-                    if let Ok(current) = serde_json::from_slice::<Value>(&raw)
-                        && current.get("other_sessions").is_some()
-                    {
-                        doc = activate(current, doc)?;
-                        changed = true;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
-            }
+        let Some((_, current)) = native_document(dest)? else {
+            return isolated_bytes(bytes);
+        };
+        if current.get("other_sessions").is_none() {
+            return isolated_bytes(bytes);
         }
-        if changed {
-            Ok(serde_json::to_vec_pretty(&doc).unwrap())
-        } else {
-            Ok(bytes)
-        }
+        let mut chosen: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        isolate(&mut chosen)?;
+        Ok(serde_json::to_vec_pretty(&activate(current, chosen)?).unwrap())
     })
+    .map_err(|err| {
+        crate::msg3(
+            PROFILE_ERR_COPY_CONTEXT,
+            PROFILE_COPY_CONTEXT_LOAD,
+            dest.display(),
+            err,
+        )
+    })
+}
+
+fn native_document(path: &Path) -> Result<Option<(Vec<u8>, Value)>, String> {
+    let bytes = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let doc = serde_json::from_slice(&bytes).map_err(
+        |_| "Cannot read the existing Codex login. Recover auth.json or sign in again first.",
+    )?;
+    Ok(Some((bytes, doc)))
+}
+
+/// The native login owns the rotating grant. Commit it first, then mirror
+/// just that login into the selected saved profile. Never lock across HTTP.
+pub(super) fn refresh_linked(
+    paths: &Paths,
+    file: &Path,
+    tokens: &mut Tokens,
+) -> Result<bool, String> {
+    let Some((original, mut doc)) = native_document(&paths.auth)? else {
+        return Ok(false);
+    };
+    let Some(others) = doc.get_mut("other_sessions") else {
+        return Ok(false);
+    };
+    let linked = others
+        .as_array_mut()
+        .ok_or("Invalid linked Codex sessions")?;
+    if linked.is_empty() {
+        return Ok(false);
+    }
+    ensure_file_auth_store(&paths.auth)?;
+    let saved = fs::read(file).map_err(|e| e.to_string())?;
+    let chosen: Value = serde_json::from_slice(&saved).map_err(|e| e.to_string())?;
+    if crate::auth::document_tokens(file, &chosen)? != *tokens {
+        return Err(AUTH_ERR_REFRESH_STATE_CHANGED.into());
+    }
+    let Some(pos) = matching_login(linked, &chosen)? else {
+        return Ok(false);
+    };
+    let login = &mut linked[pos];
+    if login.get("other_sessions").is_some() {
+        return Err("Nested linked logins cannot be refreshed safely.".into());
+    }
+    let native = crate::auth::document_tokens(&paths.auth, login)?;
+    let needs_refresh = native == *tokens;
+    if needs_refresh {
+        crate::auth::refresh_linked_grant(&paths.auth, login, &native)?;
+    }
+    let updated = crate::auth::document_tokens(&paths.auth, login)?;
+    if updated.access_token.is_none() || owner(login)? != owner(&chosen)? {
+        return Err(AUTH_ERR_REFRESH_STATE_CHANGED.into());
+    }
+    let mirror = serde_json::to_vec_pretty(login).unwrap();
+    let _commit = crate::auth::lock_auth(&paths.auth)?;
+    ensure_file_auth_store(&paths.auth)?;
+    if fs::read(&paths.auth).ok().as_ref() != Some(&original)
+        || fs::read(file).ok().as_ref() != Some(&saved)
+    {
+        return Err(AUTH_ERR_REFRESH_STATE_CHANGED.into());
+    }
+    if needs_refresh {
+        crate::common::write_atomic_private(
+            &paths.auth,
+            &serde_json::to_vec_pretty(&doc).unwrap(),
+        )?;
+    }
+    crate::common::write_atomic_private(file, &mirror)?;
+    *tokens = updated;
+    Ok(true)
 }
 
 /// Called under profiles.lock. Preflight the entire conversion, then back up
@@ -115,12 +195,12 @@ pub(super) fn migrate(
     paths: &Paths,
     index: &mut ProfilesIndex,
     original: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if index.version > PROFILES_INDEX_VERSION {
         return Err("Newer profile store detected. Update codex-profiles before writing.".into());
     }
     if index.version == PROFILES_INDEX_VERSION && !has_legacy_schema(original) {
-        return Ok(());
+        return Ok(false);
     }
     let mut edits = Vec::new();
     for path in profile_files(&paths.profiles)? {
@@ -131,11 +211,13 @@ pub(super) fn migrate(
         let Ok(mut value) = serde_json::from_slice::<Value>(&raw) else {
             continue;
         };
-        if let Ok(tokens) = read_tokens(&path) {
-            update_profiles_index_entry(index, &id, Some(&tokens), None);
+        let isolated = isolate(&mut value)?;
+        let parsed = crate::auth::document_tokens(&path, &value);
+        if let Ok(tokens) = &parsed {
+            update_profiles_index_entry(index, &id, Some(tokens), None);
         }
-        if isolate(&mut value)? {
-            if path.is_symlink() || read_tokens(&path).is_err() {
+        if isolated {
+            if path.is_symlink() || parsed.is_err() {
                 return Err(
                     "Cannot safely migrate this linked profile. Check saved logins.".into(),
                 );
@@ -174,7 +256,7 @@ pub(super) fn migrate(
         "Migrated saved profiles. Private backup in {}",
         backup.display()
     );
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -209,7 +291,7 @@ mod tests {
         fs::write(&file, a.to_string()).unwrap();
         fs::write(&paths.profiles_index, index.to_string()).unwrap();
         fs::write(&paths.auth, a.to_string()).unwrap();
-        let result = read_profiles_index(&paths).unwrap();
+        let result = open_profiles_index(&paths).unwrap();
         assert_eq!(result.version, 4);
         assert_eq!(
             result.profiles["old"].workspace_or_org_id.as_deref(),
@@ -218,7 +300,7 @@ mod tests {
         assert_eq!(result.profiles["old"].label.as_deref(), Some("work"));
         assert_eq!(fs::read_to_string(&paths.auth).unwrap(), a.to_string());
         assert!(!fs::read_to_string(&file).unwrap().contains("fake-b"));
-        read_profiles_index(&paths).unwrap();
+        open_profiles_index(&paths).unwrap();
         let backups: Vec<_> = fs::read_dir(&paths.profiles)
             .unwrap()
             .flatten()
@@ -251,7 +333,7 @@ mod tests {
         for version in [3, 99] {
             let index = json!({"version":version}).to_string();
             fs::write(&paths.profiles_index, &index).unwrap();
-            assert!(read_profiles_index(&paths).is_err());
+            assert!(open_profiles_index(&paths).is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), doc.to_string());
             assert_eq!(fs::read_to_string(&paths.profiles_index).unwrap(), index);
         }
@@ -304,5 +386,113 @@ mod tests {
         let index = read_profiles_index(&paths).unwrap();
         assert_eq!(index.profiles.len(), 2);
         assert_eq!(labels_from_index(&index).len(), 2);
+    }
+
+    #[test]
+    fn migrated_label_and_id_survive_an_unlabeled_save() {
+        let (_dir, paths) = setup();
+        let a = login("a", "one").to_string();
+        let profile = paths.profiles.join("legacy.json");
+        fs::write(&profile, &a).unwrap();
+        fs::write(&paths.auth, &a).unwrap();
+        fs::write(
+            &paths.profiles_index,
+            r#"{"version":3,"profiles":{"legacy":{"label":"work"}}}"#,
+        )
+        .unwrap();
+        list_profiles(&paths, true, false).unwrap();
+        save_profile(&paths, None, true).unwrap();
+        let index = read_profiles_index(&paths).unwrap();
+        assert_eq!(
+            labels_from_index(&index).get("work").map(String::as_str),
+            Some("legacy")
+        );
+        assert!(profile.is_file());
+        assert_eq!(profile_files(&paths.profiles).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn damaged_active_login_is_never_replaced() {
+        let (_dir, paths) = setup();
+        fs::write(&paths.auth, login("a", "one").to_string()).unwrap();
+        save_profile(&paths, Some("work".into()), true).unwrap();
+        for raw in [r#"{"tokens":{"#, "null", "{}", r#"{"tokens":{}}"#] {
+            for force in [false, true] {
+                fs::write(&paths.auth, raw).unwrap();
+                assert!(
+                    load_profile(&paths, Some("work".into()), None, force, false, true).is_err()
+                );
+                assert_eq!(fs::read_to_string(&paths.auth).unwrap(), raw);
+            }
+        }
+        fs::remove_file(&paths.auth).unwrap();
+        load_profile(&paths, Some("work".into()), None, false, false, true).unwrap();
+    }
+
+    #[test]
+    fn failed_upgrade_blocks_status_before_usage_or_refresh() {
+        let (_dir, paths) = setup();
+        fs::write(
+            paths.codex.join("config.toml"),
+            "chatgpt_base_url = 'http://127.0.0.1:1'",
+        )
+        .unwrap();
+        let file = paths.profiles.join("old.json");
+        let mut doc = login("a", "one");
+        doc["other_sessions"] = json!({"wrong":true});
+        fs::write(&file, doc.to_string()).unwrap();
+        for version in [3, 99] {
+            let raw = json!({"version":version,"profiles":{"old":{"label":"work"}}}).to_string();
+            fs::write(&paths.profiles_index, &raw).unwrap();
+            for (all, id) in [(true, None), (false, None), (false, Some("old".into()))] {
+                assert!(status_profiles(&paths, all, false, None, id, true).is_err());
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), doc.to_string());
+            assert_eq!(fs::read_to_string(&paths.profiles_index).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn refreshed_inactive_login_survives_load() {
+        use crate::test_utils::{ENV_MUTEX, http_ok_response, set_env_guard, spawn_server};
+        let (_dir, paths) = setup();
+        let mut a = login("a", "one");
+        let b = login("b", "two");
+        let c = login("c", "three");
+        fs::write(&paths.auth, b.to_string()).unwrap();
+        save_profile(&paths, Some("second".into()), true).unwrap();
+        let file = profile_files(&paths.profiles).unwrap().pop().unwrap();
+        a["other_sessions"] = json!([b, c]);
+        fs::write(&paths.auth, a.to_string()).unwrap();
+        let mut tokens = read_tokens(&file).unwrap();
+        {
+            let _guard = ENV_MUTEX.lock().unwrap();
+            let url = spawn_server(http_ok_response(
+                r#"{"access_token":"fresh","refresh_token":"rotated"}"#,
+                "application/json",
+            ));
+            let _env = set_env_guard("CODEX_REFRESH_TOKEN_URL_OVERRIDE", Some(&url));
+            refresh_profile_tokens_for_status(&file, &mut tokens).unwrap();
+        }
+        let read = |path: &Path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+        let native = read(&paths.auth);
+        assert_eq!(native["tokens"], a["tokens"]);
+        assert_eq!(native["other_sessions"][1], c);
+        assert_eq!(
+            native["other_sessions"][0]["tokens"]["refresh_token"],
+            "rotated"
+        );
+        assert_eq!(read(&file)["tokens"]["refresh_token"], "rotated");
+        // A stale saved copy must adopt a newer native rotation without
+        // attempting another refresh or rewriting the linked accounts.
+        fs::write(&file, b.to_string()).unwrap();
+        let mut stale = read_tokens(&file).unwrap();
+        let before = fs::read(&paths.auth).unwrap();
+        refresh_profile_tokens_for_status(&file, &mut stale).unwrap();
+        assert_eq!(stale, tokens);
+        assert_eq!(fs::read(&paths.auth).unwrap(), before);
+        assert_eq!(read(&file)["tokens"]["refresh_token"], "rotated");
+        load_profile(&paths, Some("second".into()), None, true, false, true).unwrap();
+        assert_eq!(read(&paths.auth)["tokens"]["access_token"], "fresh");
     }
 }
