@@ -442,6 +442,16 @@ fn file_identity(file: &fs::File) -> std::io::Result<FileIdentity> {
 }
 
 impl CreatedFile {
+    /// Hold the exact backup file through validation and non-recursive cleanup.
+    pub(crate) fn observe(path: &Path) -> std::io::Result<Self> {
+        let file = fs::File::open(path)?;
+        let identity = file_identity(&file)?;
+        Ok(Self {
+            _file: file,
+            identity,
+        })
+    }
+
     /// Rollback under the caller's store lock, preserving detected replacements
     /// and edits. The final identity check and unlink are separate operations;
     /// a noncooperating writer can still race them. See docs/compatibility.md.

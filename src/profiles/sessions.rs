@@ -188,77 +188,6 @@ pub(super) fn refresh_linked(
     Ok(true)
 }
 
-/// Called under profiles.lock. Preflight the entire conversion, then back up
-/// only files which will change. The index is the last commit, so retries
-/// after an interruption can finish without reintroducing inactive logins.
-pub(super) fn migrate(
-    paths: &Paths,
-    index: &mut ProfilesIndex,
-    original: &str,
-) -> Result<bool, String> {
-    if index.version > PROFILES_INDEX_VERSION {
-        return Err("Newer profile store detected. Update codex-profiles before writing.".into());
-    }
-    if index.version == PROFILES_INDEX_VERSION && !has_legacy_schema(original) {
-        return Ok(false);
-    }
-    let mut edits = Vec::new();
-    for path in profile_files(&paths.profiles)? {
-        let Some(id) = profile_id_from_path(&path) else {
-            continue;
-        };
-        let raw = fs::read(&path).map_err(|e| e.to_string())?;
-        let Ok(mut value) = serde_json::from_slice::<Value>(&raw) else {
-            continue;
-        };
-        let isolated = isolate(&mut value)?;
-        let parsed = crate::auth::document_tokens(&path, &value);
-        if let Ok(tokens) = &parsed {
-            update_profiles_index_entry(index, &id, Some(tokens), None);
-        }
-        if isolated {
-            if path.is_symlink() || parsed.is_err() {
-                return Err(
-                    "Cannot safely migrate this linked profile. Check saved logins.".into(),
-                );
-            }
-            edits.push((path, raw, serde_json::to_vec_pretty(&value).unwrap()));
-        }
-    }
-    let dir = &mut fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        dir.mode(0o700);
-    }
-    let backup = paths.profiles.join(format!(
-        "backup-before-v4-{}",
-        jiff::Timestamp::now().as_nanosecond()
-    ));
-    dir.create(&backup)
-        .map_err(|e| format!("Cannot create migration backup: {e}"))?;
-    let save = |name: &Path, bytes: &[u8]| {
-        crate::common::write_atomic_private(&backup.join(name.file_name().unwrap()), bytes)
-    };
-    save(&paths.profiles_index, original.as_bytes())?;
-    for (path, raw, _) in &edits {
-        save(path, raw)?;
-    }
-    for (path, raw, new) in &edits {
-        if fs::read(path).map_err(|e| e.to_string())? != *raw {
-            return Err(AUTH_ERR_REFRESH_STATE_CHANGED.into());
-        }
-        crate::common::write_atomic_private(path, new)?;
-    }
-    index.version = PROFILES_INDEX_VERSION;
-    write_profiles_index(paths, index)?;
-    eprintln!(
-        "Migrated saved profiles. Private backup in {}",
-        backup.display()
-    );
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_is_private_idempotent_and_preserves_labels() {
+    fn verified_migration_cleans_up_and_preserves_labels() {
         let (_dir, paths) = setup();
         let index =
             json!({"version":3,"profiles":{"old":{"label":"work","workspace_or_org_id":"old"}}});
@@ -306,21 +235,7 @@ mod tests {
             .flatten()
             .filter(|f| f.path().is_dir())
             .collect();
-        assert_eq!(backups.len(), 1);
-        let dir = backups[0].path();
-        assert_eq!(
-            fs::read_to_string(dir.join("old.json")).unwrap(),
-            a.to_string()
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("profiles.json")).unwrap(),
-            index.to_string()
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0);
-        }
+        assert!(backups.is_empty());
     }
 
     #[test]

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2]
+
+### Changed
+
+- Remove temporary backups after verifying the upgraded profile store.
+  Check matching 0.4.1 backups on the next store open. Keep uncertain
+  backups and unique linked logins for recovery.
+
 ## [0.4.1]
 
 ### Fixed
@@ -251,7 +259,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pre-commit hooks for code quality
 - Binary releases for 5 platforms (Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64)
 
-[Unreleased]: https://github.com/midhunmonachan/codex-profiles/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/midhunmonachan/codex-profiles/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/midhunmonachan/codex-profiles/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/midhunmonachan/codex-profiles/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/midhunmonachan/codex-profiles/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/midhunmonachan/codex-profiles/compare/v0.3.1...v0.3.2

@@ -2,9 +2,9 @@
 
 ## Current status
 
-0.4.1 is in preparation. It migrates the profile index, isolates linked
-logins and updates workspace matching, refresh, locking and upstream monitoring.
-See [compatibility](compatibility.md) for upgrade and rollback instructions.
+0.4.1 is published. Version 0.4.2 adds automatic cleanup of verified
+migration backups. See [compatibility](compatibility.md) for exceptions
+and recovery instructions.
 
 Status at [`b43e063`](https://github.com/midhunmonachan/codex-profiles/commit/b43e0630db41e0afe35a1579eb01c8c9f398cbf0):
 

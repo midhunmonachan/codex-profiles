@@ -1,3 +1,4 @@
+mod migration;
 mod sessions;
 use colored::Colorize;
 use inquire::{Confirm, MultiSelect, Select};
@@ -991,7 +992,7 @@ pub(crate) fn open_profiles_index(paths: &Paths) -> Result<ProfilesIndex, String
         return Ok(ProfilesIndex::default());
     };
     let mut index = decode_index(paths, &contents)?;
-    sessions::migrate(paths, &mut index, &contents)?;
+    migration::migrate(paths, &mut index, &contents)?;
     Ok(index)
 }
 
@@ -1035,10 +1036,14 @@ pub(crate) fn read_profiles_index_relaxed(paths: &Paths) -> ProfilesIndex {
     }
 }
 
-pub(crate) fn write_profiles_index(paths: &Paths, index: &ProfilesIndex) -> Result<(), String> {
+fn index_json(index: &ProfilesIndex) -> String {
     let json = serde_json::to_string_pretty(index)
         .expect("profile metadata contains only JSON values and string keys");
-    crate::common::write_atomic_private(&paths.profiles_index, format!("{json}\n").as_bytes())
+    format!("{json}\n")
+}
+
+pub(crate) fn write_profiles_index(paths: &Paths, index: &ProfilesIndex) -> Result<(), String> {
+    crate::common::write_atomic_private(&paths.profiles_index, index_json(index).as_bytes())
         .map_err(|err| crate::msg1(PROFILE_ERR_WRITE_INDEX, err))
 }
 
@@ -1058,7 +1063,7 @@ pub(crate) fn repair_profiles_metadata(paths: &Paths) -> Result<Vec<String>, Str
         })?;
         match decode_index(paths, &contents) {
             Ok(mut index) => {
-                if sessions::migrate(paths, &mut index, &contents)? {
+                if migration::migrate(paths, &mut index, &contents)? {
                     repairs.push("Normalized profiles index format".to_string());
                 }
                 index

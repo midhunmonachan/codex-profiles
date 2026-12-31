@@ -12,12 +12,26 @@ still documents file storage. Linked logins are internal file data.
 
 The first locked read of an older index upgrades it to version 4. IDs and
 labels stay in place. The selected tokens.account_id takes precedence over
-an older workspace claim. Migration backs up the original index and any
-changed profile in profiles/backup-before-v4-* before writing. It leaves
-the active Codex file alone. Keep backups private. They may contain several
-logins. To undo the migration before further changes, close all clients and
-copy the backup files back into the profiles directory. Avoid restoring stale
-credentials after rotation. Remove the backup once you have verified the upgrade.
+an older workspace claim. Starting with 0.4.2, migration saves the old
+index and changed profiles in a private temporary folder under
+$CODEX_HOME/profiles/migration-v4-*. It reads the migrated files back and
+checks profile IDs, labels, credentials, index contents and the unchanged
+active login. Cleanup requires a matching copy of each removed linked
+login in the active file or a saved profile.
+
+Version 0.4.1 left unmarked backup-before-v4-* folders. On opening an
+upgraded store, the tool checks the timestamp against filesystem creation
+times and requires the original version 3 index format, matching IDs,
+accounts, labels and the exact expected migration result. Older folders
+have no historical snapshot of the active file. The tool checks it for
+changes during verification. Missing creation times, unexpected files,
+links or changed data prevent cleanup. No folder is deleted recursively.
+
+If verification fails, keep the reported backup private. It can contain
+unencrypted credentials. Close Codex and compare it with the current
+profiles before restoring missing files. Avoid replacing newer credentials
+after rotation. Cleanup checks each file before removal, so an interruption
+during deletion can leave a partial backup.
 
 Save, sync, import and export keep only the root login. Version 1 transfer
 bundles remain supported. Loading preserves native linked logins, preferring
