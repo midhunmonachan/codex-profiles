@@ -2,6 +2,10 @@
 
 ## Current status
 
+0.4.1 is in preparation. It migrates the profile index, isolates linked
+logins and updates workspace matching, refresh, locking and upstream monitoring.
+See [compatibility](compatibility.md) for upgrade and rollback instructions.
+
 Status at [`b43e063`](https://github.com/midhunmonachan/codex-profiles/commit/b43e0630db41e0afe35a1579eb01c8c9f398cbf0):
 
 - [v0.4.0](https://github.com/midhunmonachan/codex-profiles/releases/tag/v0.4.0)
@@ -18,7 +22,7 @@ Status at [`b43e063`](https://github.com/midhunmonachan/codex-profiles/commit/b4
   still open. [Encrypted exports (#20)](https://github.com/midhunmonachan/codex-profiles/issues/20)
   remain separate design work. Neither feature is implemented.
 
-## Pending transfer safety changes
+## Transfer safety changes on main
 
 [PR #49](https://github.com/midhunmonachan/codex-profiles/pull/49) contains the
 import/export safety patch. It creates new files without replacing an occupied

@@ -542,6 +542,7 @@ fn read_legacy_update_cache(paths: &Paths) -> Result<Option<UpdateCache>, String
         return Ok(None);
     };
     let cache = serde_json::from_value::<UpdateCache>(value.clone()).map_err(|e| e.to_string())?;
+    let _lock = lock_usage(paths)?;
     if let Ok(index) = read_profiles_index(paths) {
         let _ = write_profiles_index(paths, &index);
     }

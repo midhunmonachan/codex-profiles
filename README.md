@@ -67,6 +67,11 @@ Requires Rust 1.94+
 
 </details>
 
+Upgrading from 0.4.0 or earlier? Close active clients first. The first
+profile index upgrade creates a private backup. Earlier exports may contain
+other linked logins. Keep those files private and create fresh exports.
+See [upgrade and rollback](docs/compatibility.md#041-upgrade-and-compatibility).
+
 ## Quick Start
 
 ```bash

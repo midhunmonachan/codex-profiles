@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1]
+
+### Fixed
+
+- Save and export only the selected login. Preserve native linked accounts
+  when switching and refuse unsafe switches even with --force.
+- Match the selected workspace after a native Codex workspace switch.
+- Use the stored OAuth client ID and check the issuer before refresh.
+- Coordinate active file changes with the Codex credential lock.
+- Upgrade old indexes to version 4 with a private backup. Existing IDs,
+  labels and version 1 transfers remain usable. See the [upgrade guide](docs/compatibility.md).
+- Avoid replacing occupied import and export destinations and check file
+  identity before rollback.
+
 ### Added
 
 - Verify published release assets, attestations, and npm/crates.io packages after
@@ -237,7 +251,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pre-commit hooks for code quality
 - Binary releases for 5 platforms (Linux x64/ARM64, macOS Intel/Apple Silicon, Windows x64)
 
-[Unreleased]: https://github.com/midhunmonachan/codex-profiles/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/midhunmonachan/codex-profiles/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/midhunmonachan/codex-profiles/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/midhunmonachan/codex-profiles/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/midhunmonachan/codex-profiles/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/midhunmonachan/codex-profiles/compare/v0.3.0...v0.3.1

@@ -411,6 +411,26 @@ class CompatibilityTests(unittest.TestCase):
             self.assertEqual(report["status"], "incomplete")
             self.assertIn("no compatibility conclusion", (Path(temporary) / "report.md").read_text())
 
+    def test_compressed_tree_is_bounded_and_verified(self):
+        import gzip
+        from unittest.mock import MagicMock
+        opener = MagicMock()
+        response = opener.open.return_value.__enter__.return_value
+        response.headers = {"Content-Encoding": "gzip"}
+        response.read.return_value = gzip.compress(b"x" * 512)
+        url = f"{monitor.API}/git/trees/{HEAD}?recursive=1"
+        with patch.object(http.urllib.request, "build_opener", return_value=opener):
+            self.assertEqual(http.fetch_bytes(url), b"x" * 512)
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                http.fetch_bytes(url, limit=100)
+
+    def test_same_commit_still_validates_reviewed_tree(self):
+        with patch.object(monitor, "fetch_json", side_effect=[
+            {"sha": self.baseline["reviewed_commit"]}, self.tree
+        ]) as request:
+            self.assertEqual(monitor.check_compatibility(self.baseline)["status"], "unchanged")
+            self.assertEqual(request.call_count, 2)
+
     def test_documented_baseline_and_no_mutation(self):
         original = monitor.DEFAULT_BASELINE.read_bytes()
         docs = (ROOT / "docs/compatibility.md").read_text(encoding="utf-8")

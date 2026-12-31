@@ -3332,7 +3332,7 @@ fn compat_v02_profiles_index_loads_correctly() {
 
 /// Running `doctor --fix` against a v0.1.0-format index must:
 /// * report normalisation in its repair log, and
-/// * rewrite the file so it has `version: 3` and no legacy fields.
+/// * rewrite the file so it has `version: 4` and no legacy fields.
 #[test]
 fn compat_v01_doctor_fix_migrates_index() {
     let env = TestEnv::new();
@@ -3375,14 +3375,14 @@ fn compat_v01_doctor_fix_migrates_index() {
         "expected doctor --fix to report a normalisation/migration, got:\n{out}"
     );
 
-    // Rewritten file must have version 3 and no legacy fields.
+    // Rewritten file must have version 4 and no legacy fields.
     let rewritten: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap())
             .expect("rewritten file must be valid JSON after doctor --fix");
     assert_eq!(
         rewritten["version"],
-        serde_json::json!(3),
-        "expected version:3 after doctor --fix, got {}",
+        serde_json::json!(4),
+        "expected version:4 after doctor --fix, got {}",
         rewritten["version"]
     );
     assert!(

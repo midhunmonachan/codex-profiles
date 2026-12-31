@@ -238,6 +238,13 @@ pub fn extract_email_and_plan(tokens: &Tokens) -> (Option<String>, Option<String
     (email, plan)
 }
 
+pub(crate) fn login_user(tokens: &Tokens) -> Option<String> {
+    let auth = decode_id_token_claims(tokens.id_token.as_deref()?)?.auth?;
+    auth.chatgpt_user_id
+        .or(auth.user_id)
+        .filter(|u| !u.is_empty())
+}
+
 pub fn extract_profile_identity(tokens: &Tokens) -> Option<ProfileIdentityKey> {
     if is_api_key_profile(tokens) {
         let principal_id = token_account_id(tokens)?.to_string();
@@ -262,21 +269,24 @@ pub fn extract_profile_identity(tokens: &Tokens) -> Option<ProfileIdentityKey> {
         .or_else(|| token_account_id(tokens).map(str::to_string))
         .and_then(|value| normalize_identity_value(&value))?;
 
-    let workspace_or_org_id = claims
-        .as_ref()
-        .and_then(|claims| {
-            claims
-                .auth
-                .as_ref()
-                .and_then(|auth| auth.chatgpt_account_id.clone())
-        })
+    let workspace_or_org_id = token_account_id(tokens)
+        .map(str::to_owned)
         .or_else(|| {
             claims
                 .as_ref()
-                .and_then(|claims| claims.organization_id.clone())
+                .and_then(|claims| {
+                    claims
+                        .auth
+                        .as_ref()
+                        .and_then(|auth| auth.chatgpt_account_id.clone())
+                })
+                .or_else(|| {
+                    claims
+                        .as_ref()
+                        .and_then(|claims| claims.organization_id.clone())
+                })
+                .or_else(|| claims.as_ref().and_then(|claims| claims.project_id.clone()))
         })
-        .or_else(|| claims.as_ref().and_then(|claims| claims.project_id.clone()))
-        .or_else(|| token_account_id(tokens).map(str::to_string))
         .and_then(|value| normalize_identity_value(&value))
         .unwrap_or_else(|| "unknown".to_string());
 
@@ -476,9 +486,13 @@ pub fn refresh_profile_tokens(path: &Path, tokens: &mut Tokens) -> Result<(), St
         .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AUTH_ERR_PROFILE_NO_REFRESH_TOKEN.to_string())?;
-    let refreshed = refresh_access_token(refresh_token)?;
+    let document: serde_json::Value = serde_json::from_str(&initial_contents)
+        .map_err(|_| AUTH_ERR_REFRESH_STATE_CHANGED.to_string())?;
+    let client = refresh_client(&document)?;
+    let refreshed = request_refresh(refresh_token, client)?;
     validate_refresh_response(&refreshed)?;
 
+    let _commit = lock_auth(path)?;
     // The request can take long enough for Codex login, load, or another
     // refresh to replace the file. Re-read before applying the response so a
     // stale response cannot overwrite a newer account or token rotation.
@@ -513,7 +527,11 @@ fn same_auth_document_context(left: &str, right: &str) -> bool {
     fn without_tokens_and_refresh(value: &str) -> Option<serde_json::Value> {
         let mut value = serde_json::from_str::<serde_json::Value>(value).ok()?;
         let object = value.as_object_mut()?;
-        object.remove("tokens");
+        if let Some(tokens) = object.get_mut("tokens").and_then(|v| v.as_object_mut()) {
+            for key in ["account_id", "access_token", "id_token", "refresh_token"] {
+                tokens.remove(key);
+            }
+        }
         object.remove("last_refresh");
         Some(value)
     }
@@ -565,12 +583,78 @@ fn parse_auth_store_mode(value: &str) -> Result<AuthStoreMode, String> {
     }
 }
 
-fn refresh_access_token(refresh_token: &str) -> Result<RefreshResponse, String> {
-    let request = RefreshRequest {
-        client_id: std::env::var(CLIENT_ID_OVERRIDE_ENV_VAR)
+/// Codex uses a stable sidecar across atomic replacements. Never wait indefinitely
+/// or keep this guard across prompts or HTTP requests.
+pub(crate) fn lock_auth(path: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::time::Instant;
+    if path.file_name().and_then(|s| s.to_str()) != Some("auth.json") {
+        return Ok(None);
+    }
+    let lock_path = path.with_extension("json.lock");
+    for file in [path, &lock_path] {
+        if file.is_symlink() {
+            return Err("Cannot safely replace a symlinked Codex auth file or lock.".into());
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(lock_path)
+        .map_err(|e| format!("Cannot open Codex auth lock: {e}"))?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => return Err(format!("Cannot acquire Codex auth lock: {e}")),
+        }
+    }
+}
+
+fn refresh_client(document: &serde_json::Value) -> Result<String, String> {
+    let provenance = &document["tokens"]["oauth_provenance"];
+    if provenance.is_null() {
+        return Ok(std::env::var(CLIENT_ID_OVERRIDE_ENV_VAR)
             .ok()
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| CLIENT_ID.to_string()),
+            .unwrap_or_else(|| CLIENT_ID.to_string()));
+    }
+    // A profile can come from an untrusted bundle. Never let its issuer
+    // redirect a refresh token. An explicit local override remains authoritative.
+    let issuer = provenance["issuer"]
+        .as_str()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if issuer.is_empty()
+        || (issuer != "https://auth.openai.com"
+            && std::env::var(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR)
+                .map_or(true, |url| url != format!("{issuer}/oauth/token")))
+    {
+        return Err("Unsupported OAuth issuer. Configure a trusted matching CODEX_REFRESH_TOKEN_URL_OVERRIDE or sign in again.".into());
+    }
+    provenance["client_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Missing OAuth client ID. Sign in again.".into())
+}
+
+#[cfg(test)]
+fn refresh_access_token(refresh_token: &str) -> Result<RefreshResponse, String> {
+    request_refresh(refresh_token, refresh_client(&serde_json::Value::Null)?)
+}
+
+fn request_refresh(refresh_token: &str, client_id: String) -> Result<RefreshResponse, String> {
+    let request = RefreshRequest {
+        client_id,
         grant_type: "refresh_token",
         refresh_token: refresh_token.to_string(),
     };
@@ -1000,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_profile_identity_prefers_user_and_workspace_claims() {
+    fn extract_profile_identity_prefers_selected_workspace_over_stale_claim() {
         let id_token = build_id_token_payload(
             "{\"email\":\"me@example.com\",\"https://api.openai.com/auth\":{\"chatgpt_plan_type\":\"team\",\"chatgpt_user_id\":\"user-123\",\"chatgpt_account_id\":\"ws-123\"}}",
         );
@@ -1012,7 +1096,7 @@ mod tests {
         };
         let identity = extract_profile_identity(&tokens).unwrap();
         assert_eq!(identity.principal_id, "user-123");
-        assert_eq!(identity.workspace_or_org_id, "ws-123");
+        assert_eq!(identity.workspace_or_org_id, "acct-fallback");
         assert_eq!(identity.plan_type, "team");
     }
 
@@ -2133,5 +2217,38 @@ mod tests {
         );
         assert_ne!(fs::read(&path).unwrap(), initial_bytes);
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stored_oauth_client_takes_precedence_and_untrusted_issuers_fail() {
+        let mut doc = json!({"tokens":{"oauth_provenance":{"issuer":"https://auth.openai.com/","client_id":"saved-client"}}});
+        assert_eq!(refresh_client(&doc).unwrap(), "saved-client");
+        doc["tokens"]["oauth_provenance"]["issuer"] = json!("https://untrusted.invalid");
+        assert!(refresh_client(&doc).is_err());
+    }
+
+    #[test]
+    fn commit_guard_holds_the_native_sidecar_only_for_active_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let guard = lock_auth(&path).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("json.lock"))
+            .unwrap();
+        assert!(matches!(
+            file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        file.try_lock().unwrap();
+        assert!(lock_auth(&dir.path().join("saved.json")).unwrap().is_none());
     }
 }

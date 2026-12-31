@@ -969,7 +969,7 @@ mod tests {
         fs::write(paths.profiles.join("saved.json"), auth).unwrap();
         fs::write(
             &paths.profiles_index,
-            r#"{"version":3,"profiles":{"saved":{}}}"#,
+            r#"{"version":4,"profiles":{"saved":{}}}"#,
         )
         .unwrap();
         fs::write(&paths.profiles_lock, b"").unwrap();

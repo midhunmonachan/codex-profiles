@@ -1,3 +1,4 @@
+mod sessions;
 use chrono::{DateTime, Local};
 use colored::Colorize;
 use inquire::{Confirm, MultiSelect, Select};
@@ -47,7 +48,7 @@ use crate::{
 };
 use crate::{
     Paths, USAGE_UNAVAILABLE_API_KEY_DETAIL, USAGE_UNAVAILABLE_API_KEY_TITLE, command_name,
-    copy_atomic, write_atomic,
+    write_atomic,
 };
 use crate::{UsageLock, format_usage_unavailable, lock_usage, read_base_url, usage_unavailable};
 
@@ -84,6 +85,7 @@ struct PreparedImportProfile {
 pub fn save_profile(paths: &Paths, label: Option<String>, json: bool) -> Result<(), String> {
     let use_color = use_color_stdout();
     let mut store = ProfileStore::load(paths)?;
+    let _commit = crate::auth::lock_auth(&paths.auth)?;
     let tokens = read_tokens(&paths.auth)?;
     let id = resolve_save_id(paths, &mut store.profiles_index, &tokens)?;
 
@@ -253,8 +255,9 @@ pub fn export_profiles(
         let path = profile_path_for_id(&paths.profiles, &id);
         let raw = fs::read_to_string(&path)
             .map_err(|err| crate::msg2(PROFILE_ERR_READ_PROFILES_DIR, path.display(), err))?;
-        let contents: serde_json::Value = serde_json::from_str(&raw)
+        let mut contents: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|err| format!("Error: Saved profile '{}' is invalid JSON: {err}", id))?;
+        sessions::isolate(&mut contents)?;
         profiles.push(ExportedProfile {
             label: label_for_id(&store.labels, &id),
             id,
@@ -462,6 +465,7 @@ pub fn load_profile(
 
     let mut store = ProfileStore::load(paths)?;
 
+    let commit = crate::auth::lock_auth(&paths.auth)?;
     revalidate_load_state(
         paths,
         &snapshot,
@@ -490,6 +494,7 @@ pub fn load_profile(
     );
     store.save(paths)?;
     // Status may refresh credentials and reopen the store to sync the saved profile.
+    drop(commit);
     drop(store);
 
     if json {
@@ -930,11 +935,11 @@ fn status_all_profiles(paths: &Paths, compact: bool, json: bool) -> Result<(), S
 
 pub type Labels = BTreeMap<String, String>;
 
-const PROFILES_INDEX_VERSION: u8 = 3;
+const PROFILES_INDEX_VERSION: u8 = 4;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ProfilesIndex {
-    #[serde(default = "profiles_index_version")]
+    #[serde(default)]
     version: u8,
     #[serde(default)]
     profiles: BTreeMap<String, ProfileIndexEntry>,
@@ -969,10 +974,6 @@ struct ProfileIndexEntry {
     plan_type_key: Option<String>,
 }
 
-fn profiles_index_version() -> u8 {
-    PROFILES_INDEX_VERSION
-}
-
 fn has_legacy_schema(contents: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(contents)
         .ok()
@@ -992,19 +993,13 @@ pub(crate) fn read_profiles_index(paths: &Paths) -> Result<ProfilesIndex, String
     }
     let contents = fs::read_to_string(&paths.profiles_index)
         .map_err(|err| crate::msg2(PROFILE_ERR_READ_INDEX, paths.profiles_index.display(), err))?;
-    let had_legacy_schema = has_legacy_schema(&contents);
     let mut index: ProfilesIndex = serde_json::from_str(&contents).map_err(|_| {
         crate::msg1(
             PROFILE_ERR_INDEX_INVALID_JSON,
             paths.profiles_index.display(),
         )
     })?;
-    if index.version < PROFILES_INDEX_VERSION {
-        index.version = PROFILES_INDEX_VERSION;
-    }
-    if had_legacy_schema {
-        let _ = write_profiles_index(paths, &index);
-    }
+    sessions::migrate(paths, &mut index, &contents)?;
     Ok(index)
 }
 
@@ -1045,11 +1040,8 @@ pub(crate) fn repair_profiles_metadata(paths: &Paths) -> Result<Vec<String>, Str
         let had_legacy_schema = has_legacy_schema(&contents);
         match serde_json::from_str::<ProfilesIndex>(&contents) {
             Ok(mut index) => {
-                if index.version < PROFILES_INDEX_VERSION {
-                    index.version = PROFILES_INDEX_VERSION;
-                    normalized_index = true;
-                }
-                if had_legacy_schema {
+                if index.version != PROFILES_INDEX_VERSION || had_legacy_schema {
+                    sessions::migrate(paths, &mut index, &contents)?;
                     normalized_index = true;
                 }
                 if normalized_index {
@@ -1333,8 +1325,9 @@ fn prepare_import_profile(profile: ExportedProfile) -> Result<PreparedImportProf
     let ExportedProfile {
         id,
         label,
-        contents,
+        mut contents,
     } = profile;
+    sessions::isolate(&mut contents)?;
     let mut bytes = serde_json::to_vec_pretty(&contents)
         .expect("a parsed JSON value can be serialized to an in-memory buffer");
     bytes.push(b'\n');
@@ -1437,6 +1430,10 @@ pub(crate) fn resolve_save_id(
     let identity =
         extract_profile_identity(tokens).ok_or_else(|| AUTH_ERR_INCOMPLETE_ACCOUNT.to_string())?;
     let (desired_base, desired, candidates) = desired_candidates(paths, &identity, &email, &plan)?;
+    if candidates.len() > 1 {
+        return resolve_sync_id(paths, profiles_index, tokens)?
+            .ok_or_else(|| AUTH_ERR_AMBIGUOUS_SAVED_PROFILES.to_string());
+    }
     if let Some(primary) = pick_primary(&candidates).filter(|primary| primary != &desired) {
         return rename_profile_id(paths, profiles_index, &primary, &desired_base, &identity);
     }
@@ -1704,7 +1701,8 @@ fn read_auth_contents_opt(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn sync_profile(paths: &Paths, target: &Path) -> Result<(), String> {
-    copy_atomic(&paths.auth, target).map_err(|err| crate::msg1(PROFILE_ERR_SYNC_CURRENT, err))
+    sessions::transfer(&paths.auth, target, false)
+        .map_err(|err| crate::msg1(PROFILE_ERR_SYNC_CURRENT, err))
 }
 
 fn refresh_profile_tokens_for_status(
@@ -1724,6 +1722,7 @@ fn sync_profile_with_lock(
 ) -> Result<(), String> {
     let _lock = lock_usage(paths)?;
 
+    let _commit = crate::auth::lock_auth(&paths.auth)?;
     let active_tokens =
         read_tokens(&paths.auth).map_err(|_| AUTH_ERR_REFRESH_STATE_CHANGED.to_string())?;
     if active_tokens != *expected_active_tokens {
@@ -1964,7 +1963,7 @@ fn ordered_profile_ids(snapshot: &Snapshot, current_saved_id: Option<&str>) -> V
 }
 
 fn copy_profile(source: &Path, dest: &Path, context: &str) -> Result<(), String> {
-    copy_atomic(source, dest)
+    sessions::transfer(source, dest, context == PROFILE_COPY_CONTEXT_LOAD)
         .map_err(|err| crate::msg3(PROFILE_ERR_COPY_CONTEXT, context, dest.display(), err))
 }
 

@@ -64,7 +64,7 @@ def check_compatibility(baseline):
     paths = baseline["paths"]
     reviewed = baseline["reviewed_commit"]
     before = read_tree(reviewed, paths)
-    after = read_tree(head, paths)
+    after = before if head == reviewed else read_tree(head, paths)
     results = []
     for path in paths:
         previous = before.get(path)

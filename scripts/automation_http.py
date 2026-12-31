@@ -1,6 +1,8 @@
 """Bounded, credential-free reads of public release and upstream metadata."""
 
+import gzip
 import http.client
+import io
 import json
 import time
 import urllib.error
@@ -32,12 +34,17 @@ class PublicRedirect(urllib.request.HTTPRedirectHandler):
 def fetch_bytes(url, *, limit=64 * 1024 * 1024):
     validate_url(url)
     request = urllib.request.Request(url, headers={"User-Agent": "codex-profiles-verification"})
+    if "/git/trees/" in url:
+        request.add_header("Accept-Encoding", "gzip")
     opener = urllib.request.build_opener(PublicRedirect())
     for attempt in range(4):
         delay = 2 ** attempt
         try:
             with opener.open(request, timeout=20) as response:
                 data = response.read(limit + 1)
+                if "/git/trees/" in url and len(data) <= limit and response.headers.get("Content-Encoding") == "gzip":
+                    with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
+                        data = archive.read(limit + 1)
             if len(data) > limit:
                 raise ValueError("Public response exceeds size limit")
             return data
@@ -50,7 +57,7 @@ def fetch_bytes(url, *, limit=64 * 1024 * 1024):
                 if not retry_after.isdigit() or int(retry_after) > 15:
                     raise ValueError("Retry-After exceeds the verification retry budget") from None
                 delay = max(delay, int(retry_after))
-        except (urllib.error.URLError, TimeoutError, http.client.HTTPException):
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, EOFError, gzip.BadGzipFile):
             if attempt == 3:
                 raise ValueError("Public request failed after four attempts") from None
         time.sleep(delay)

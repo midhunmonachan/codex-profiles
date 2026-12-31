@@ -642,7 +642,11 @@ fn temporary_file_timestamp(now: SystemTime) -> Result<u128, String> {
         .map_err(|err| crate::msg1(COMMON_ERR_GET_TIME, err))
 }
 
-pub fn copy_atomic(source: &Path, dest: &Path) -> Result<(), String> {
+pub fn copy_atomic(
+    source: &Path,
+    dest: &Path,
+    transform: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     let permissions = fs::metadata(source)
         .map_err(|err| crate::msg2(COMMON_ERR_READ_METADATA, source.display(), err))?
         .permissions();
@@ -655,7 +659,7 @@ pub fn copy_atomic(source: &Path, dest: &Path) -> Result<(), String> {
     };
     let contents =
         fs::read(source).map_err(|err| crate::msg2(COMMON_ERR_READ_FILE, source.display(), err))?;
-    write_atomic_with_permissions(dest, &contents, Some(permissions))
+    write_atomic_with_permissions(dest, &transform(contents)?, Some(permissions))
 }
 
 fn ensure_file_or_absent(path: &Path) -> Result<(), String> {
@@ -1683,7 +1687,7 @@ mod tests {
         let target = dir.path().join("auth.json");
         fs::write(&source, b"synthetic credentials").unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
-        copy_atomic(&source, &target).unwrap();
+        copy_atomic(&source, &target, Ok).unwrap();
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
@@ -1691,7 +1695,7 @@ mod tests {
         // Failure to set private permissions must leave the old destination in place.
         fs::write(&source, b"replacement credentials").unwrap();
         with_failpoint(FAIL_WRITE_PERMS, || {
-            assert!(copy_atomic(&source, &target).is_err());
+            assert!(copy_atomic(&source, &target, Ok).is_err());
         });
         assert_eq!(fs::read(&target).unwrap(), b"synthetic credentials");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -1704,7 +1708,7 @@ mod tests {
             let source = dir.path().join("source.txt");
             let dest = dir.path().join("dest.txt");
             fs::write(&source, "copy").expect("write");
-            copy_atomic(&source, &dest).unwrap();
+            copy_atomic(&source, &dest, Ok).unwrap();
             assert_eq!(fs::read_to_string(&dest).unwrap(), "copy");
         });
     }
@@ -1715,7 +1719,7 @@ mod tests {
         let source = dir.path().join("source-directory");
         let dest = dir.path().join("dest.txt");
         fs::create_dir(&source).unwrap();
-        let err = copy_atomic(&source, &dest).unwrap_err();
+        let err = copy_atomic(&source, &dest, Ok).unwrap_err();
         assert!(err.contains("Failed to read"));
     }
 
@@ -1724,7 +1728,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("missing.txt");
         let dest = dir.path().join("dest.txt");
-        let err = copy_atomic(&source, &dest).unwrap_err();
+        let err = copy_atomic(&source, &dest, Ok).unwrap_err();
         assert!(err.contains("Failed to read metadata"));
     }
 

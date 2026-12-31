@@ -3,6 +3,35 @@
 Codex Profiles manages file-backed Codex credentials. It is not a browser-session
 switcher and does not promise to switch every account surface in the ChatGPT desktop app.
 
+## 0.4.1 upgrade and compatibility
+
+Reviewed December 31, 2026 against Codex CLI 0.180.0 and
+[upstream main](https://github.com/openai/codex/tree/cfbdbdcc4a6308425c91e70d30fca332f1bdd530).
+The [official authentication guide](https://learn.chatgpt.com/docs/auth)
+still documents file storage. Linked logins are internal file data.
+
+The first locked read of an older index upgrades it to version 4. IDs and
+labels stay in place. The selected tokens.account_id takes precedence over
+an older workspace claim. Migration backs up the original index and any
+changed profile in profiles/backup-before-v4-* before writing. It leaves
+the active Codex file alone. Keep backups private. They may contain several
+logins. To undo the migration before further changes, close all clients and
+copy the backup files back into the profiles directory. Avoid restoring stale
+credentials after rotation. Remove the backup once you have verified the upgrade.
+
+Save, sync, import and export keep only the root login. Version 1 transfer
+bundles remain supported. Loading preserves native linked logins, preferring
+the current native grant for the same owner and workspace. Ambiguous owners,
+different workspaces of an already linked login, and switching to an API key
+with linked logins require switching in Codex first. Force cannot bypass this.
+Active commits use auth.json.lock with a five-second timeout. Symlinked auth
+or lock files are refused. Close clients before switching since a running
+client can still have old credentials in memory.
+
+Stored OAuth client IDs take priority. Only the official issuer is accepted
+automatically. For another issuer the configured refresh URL must match its
+token endpoint. An imported file cannot choose a new network destination.
+
 ## Storage location
 
 `CODEX_HOME`, when nonempty, selects the Codex directory directly. Authentication
@@ -111,7 +140,7 @@ Usage retries are bounded. If `Retry-After` requests more than three seconds,
 status reports the server response immediately instead of blocking or retrying
 before the requested time.
 
-Refresh requests use Codex's client ID, including the nonempty
+For legacy files without OAuth provenance, refresh uses Codex's client ID, including the nonempty
 `CODEX_APP_SERVER_LOGIN_CLIENT_ID` override when configured. Successful refreshes
 update `last_refresh` along with returned tokens, matching Codex's cache format.
 The upstream `CODEX_REFRESH_TOKEN_URL_OVERRIDE` is also honored; configure it only
@@ -130,7 +159,7 @@ rotation; if multiple aliases have no exact match, a load fails closed with
 save/reload guidance, while status keeps the active account unsaved instead of
 overwriting an arbitrary alias. A selected active account is refreshed through
 its active auth file and synchronized only to that verified saved profile. The
-lock is specific to Codex Profiles; active Codex clients do not participate, so
+profile lock is separate from the Codex commit lock, so
 finishing active work before switching remains necessary.
 
 Live OAuth switching must be verified separately with accounts the tester controls.
@@ -230,7 +259,20 @@ unconditional ownership-safe deletion or all-or-nothing imports on this evidence
 
 ## Upstream monitoring
 
-The `codex-compatibility` workflow compares those six source paths against the
+Additional monitored sources for linked accounts, refresh, locking and usage
+
+- `codex-rs/login/src/token_data.rs`
+- `codex-rs/login/src/auth/storage/saved_sessions.rs`
+- `codex-rs/login/src/auth/storage_commit.rs`
+- `codex-rs/login/src/auth/storage_file.rs`
+- `codex-rs/login/src/auth/manager/saved_accounts.rs`
+- `codex-rs/login/src/auth/manager/workspace_switching.rs`
+- `codex-rs/login/src/auth/account_grant.rs`
+- `codex-rs/backend-client/src/client/rate_limit_resets.rs`
+- `codex-rs/codex-backend-openapi-models/src/models/rate_limit_status_payload.rs`
+- `codex-rs/codex-backend-openapi-models/src/models/rate_limit_status_details.rs`
+
+The `codex-compatibility` workflow compares the source paths against the
 reviewed revision in [the baseline](../.github/codex-compatibility.json) every
 Monday at 08:23 UTC and on manual dispatch. It resolves upstream `main` once and
 compares complete Git trees at immutable revisions, including file types and modes.
