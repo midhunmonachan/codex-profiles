@@ -652,7 +652,7 @@ pub(crate) fn format_usage(
 pub(crate) fn format_reset_timestamp(reset_at: i64, now: Timestamp) -> Option<String> {
     let reset_at = local_from_timestamp(reset_at)?;
     let time = reset_at.strftime("%H:%M").to_string();
-    if reset_at.date() == now.to_zoned(jiff::tz::TimeZone::system()).date() {
+    if reset_at.date() == now.to_zoned_datetime(jiff::tz::TimeZone::system()).date() {
         Some(time)
     } else {
         Some(format!("{time} on {}", reset_at.strftime("%-d %b")))
@@ -743,11 +743,11 @@ fn style_usage_bar_with_color(bar: &str, left_percent: f64, use_color: bool) -> 
     }
 }
 
-fn local_from_timestamp(ts: i64) -> Option<jiff::Zoned> {
+fn local_from_timestamp(ts: i64) -> Option<jiff::ZonedDateTime> {
     Some(
         Timestamp::from_second(ts)
             .ok()?
-            .to_zoned(jiff::tz::TimeZone::system()),
+            .to_zoned_datetime(jiff::tz::TimeZone::system()),
     )
 }
 
@@ -1065,7 +1065,8 @@ mod tests {
         assert_eq!(parse_retry_after("2"), Some(Duration::from_secs(2)));
         assert!(parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT").is_some());
         let future = jiff::fmt::rfc2822::to_string(
-            &(Timestamp::now() + Duration::from_secs(60)).to_zoned(jiff::tz::TimeZone::UTC),
+            &(Timestamp::now() + Duration::from_secs(60))
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC),
         )
         .unwrap();
         assert!(parse_retry_after(&future).is_some_and(|delay| delay > Duration::ZERO));
@@ -1386,7 +1387,7 @@ mod tests {
 
     #[test]
     fn format_reset_timestamp_helpers() {
-        let now = jiff::Zoned::now()
+        let now = jiff::ZonedDateTime::now()
             .with()
             .hour(12)
             .minute(0)

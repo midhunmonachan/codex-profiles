@@ -25,7 +25,7 @@ exclude = [
 
 [dependencies]
 base64 = "0.23"
-jiff = { version = "0.2.37", features = ["serde"] }
+jiff = { version = "1.1.1", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 colored = "3.1"
 directories = "6.0"
@@ -39,7 +39,7 @@ toml = "1.1"
 ureq = { version = "3.2", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3.25"
